@@ -91,7 +91,16 @@ def test_production_settings_require_database_and_supabase_configuration() -> No
     from app.config import Settings
 
     with pytest.raises(ValidationError, match="DATABASE_URL.*SUPABASE_URL"):
-        Settings(_env_file=None, app_env="production")
+        Settings(
+            _env_file=None,
+            app_env="production",
+            database_url="",
+            supabase_url="",
+            supabase_anon_key="",
+            supabase_service_role_key="",
+            supabase_pdf_bucket="",
+            langchain_tracing_v2=False,
+        )
 
 
 def test_application_startup_fails_without_production_configuration(monkeypatch) -> None:
@@ -103,7 +112,16 @@ def test_application_startup_fails_without_production_configuration(monkeypatch)
     monkeypatch.setattr(
         main,
         "get_settings",
-        lambda: Settings(_env_file=None, app_env="production"),
+        lambda: Settings(
+            _env_file=None,
+            app_env="production",
+            database_url="",
+            supabase_url="",
+            supabase_anon_key="",
+            supabase_service_role_key="",
+            supabase_pdf_bucket="",
+            langchain_tracing_v2=False,
+        ),
     )
 
     with (

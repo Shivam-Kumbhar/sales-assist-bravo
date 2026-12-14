@@ -3,6 +3,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
+from langsmith import tracing_context
 from openai import APIConnectionError, AuthenticationError
 
 from app.agent import ProductionAgent
@@ -16,13 +17,15 @@ def model_client(monkeypatch):
         openai_api_key="",
         openai_base_url="http://127.0.0.1:1234/v1",
         openai_model="local",
+        fallback_model="local",
         langchain_tracing_v2=False,
     )
     monkeypatch.setattr("app.agent.get_settings", lambda: settings)
     constructor = Mock()
     constructor.return_value.model_name = "local"
     monkeypatch.setattr("app.agent.ChatOpenAI", constructor)
-    return constructor
+    with tracing_context(enabled=False):
+        yield constructor
 
 
 def test_primary_response(model_client):

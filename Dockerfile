@@ -19,6 +19,8 @@ ENV PATH="/srv/.venv/bin:$PATH" \
 RUN useradd --create-home --uid 10001 api
 COPY --from=builder /srv/.venv /srv/.venv
 COPY app/ ./app/
+COPY backend/alembic.ini ./backend/alembic.ini
+COPY backend/alembic/ ./backend/alembic/
 USER api
 
 EXPOSE 8000

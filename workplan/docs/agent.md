@@ -2,7 +2,7 @@
 
 Bravo Capital analysts use this internal research copilot to ask multi-part questions about SEC filings, verify each claim in one click, and resume private conversations. Read the [client brief](../../client-breif.md) and this plan before proposing or writing code.
 
-**Current step — 2, define PostgreSQL + `pgvector` storage and the citation contract.** Step 1 (baseline, 53-PDF inventory, project cleanup, config/models validation, `ruff`, and 66 pytest tests) is complete and verified. Step 2 establishes the persistent PostgreSQL + `pgvector` schema and Alembic migrations. Step 3 populates it with passages and embeddings. Step 4 searches it.
+**Current step — 3, extract, chunk, and index the pilot filings.** Steps 1 and 2 are verified for local development. Step 2's hosted Supabase resource creation is deferred until a project/account is selected; no hosted resources were provisioned.
 
 ## Rules for every step
 
@@ -40,11 +40,13 @@ The [yearly CSVs](../../backend/database/csv/) list the source PDFs. The single-
 
 ### 2. Define PostgreSQL + `pgvector` storage and the citation contract
 
-- [ ] Provision local Docker `pgvector/pgvector:pg16` for development and Supabase (PostgreSQL + `pgvector` + private Storage bucket for raw PDFs) for hosted staging/prod.
-- [ ] Initialize `backend/alembic/` async migrations with tables for `users`, `source_documents` (versioned by SHA-256 + form/fiscal period), `document_passages` (`Vector(...)` HNSW cosine index + `tsvector` GIN index + 1-based `pdf_page` + optional `printed_page_label`), `chat_threads`, `chat_messages`, and `message_citations` (binding each claim to a `passage_id`, document version, 1-based PDF page, and verbatim excerpt).
-- [ ] Define the citation contract in the schema and response models. Each `message_citations` entry ties a claim to a real `passage_id`, its document version, a physical `pdf_page >= 1`, and a verbatim excerpt. Keep the printed page label separate. Test mismatched versions, pages, and passages.
-- [ ] Enforce row-level/server-side ownership on `chat_threads`, `chat_messages`, and `message_citations` so persisted citations resolve directly from normalized DB records (never dropped from API responses).
+- [x] Add and verify the local Docker `pgvector/pgvector:pg16` development service. Add the Supabase settings and private PDF signing integration for hosted use; actual hosted resource provisioning is deferred until a project/account is selected.
+- [x] Initialize `backend/alembic/` async migrations with tables for `users`, `source_documents` (versioned by SHA-256 + form/fiscal period), `document_passages` (`Vector(...)` HNSW cosine index + `tsvector` GIN index + 1-based `pdf_page` + optional `printed_page_label`), `chat_threads`, `chat_messages`, and `message_citations` (binding each claim to a `passage_id`, document version, 1-based PDF page, and verbatim excerpt).
+- [x] Define the citation contract in the schema and response models. Each `message_citations` entry ties a claim to a real `passage_id`, its document version, a physical `pdf_page >= 1`, and a verbatim excerpt. Keep the printed page label separate. Test mismatched versions, pages, and passages.
+- [x] Enforce server-side ownership on `chat_threads`, `chat_messages`, and `message_citations` so persisted citations resolve directly from normalized DB records (never dropped from API responses).
 - **Done when** `alembic upgrade head` works on a fresh database and a saved citation resolves to the exact passage and 1-based PDF page after a server restart.
+
+**Step 2 verification:** The local Compose PostgreSQL 16 + pgvector service was started on a fresh project volume. `alembic upgrade head` ran twice; the database remained at revision `0001`. The migration enabled the `vector` extension and created the HNSW and GIN indexes. The first full test run exposed workspace `.env` contamination in test settings and tracing; tests were isolated and tracing disabled. The final full run passed all 78 tests with live database integration enabled, including invalid page/version constraints, thread and PDF citation ownership, and citation persistence after a PostgreSQL container restart (`1/1` persisted citations matched their passage page and document version). Test fixtures were removed, leaving the migrated development database empty. `uv run ruff check .` passed. Four upstream `slowapi` deprecation warnings remain. Hosted Supabase resources were not created.
 
 ### 3. Extract, chunk, and index the pilot filings
 

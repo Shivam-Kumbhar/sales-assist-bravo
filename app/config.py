@@ -65,9 +65,9 @@ class Settings(BaseSettings):
             return self
 
         missing: list[str] = []
-        if (
-            self.database_url.get_secret_value()
-            == "postgresql+psycopg://postgres:postgres@localhost:5432/sales_assist_bravo"
+        database_url = self.database_url.get_secret_value().strip()
+        if not database_url or database_url == (
+            "postgresql+psycopg://postgres:postgres@localhost:5432/sales_assist_bravo"
         ):
             missing.append("DATABASE_URL")
         if not self.supabase_url.strip():

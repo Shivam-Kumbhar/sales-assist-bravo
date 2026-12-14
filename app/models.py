@@ -3,6 +3,7 @@ pydantic models for input validation and response structuring
 """
 
 from datetime import UTC, datetime
+from uuid import UUID
 
 from pydantic import BaseModel, Field, NonNegativeInt, field_validator
 
@@ -31,9 +32,31 @@ class ChatRequest(BaseModel):
         return value
 
 
+class Citation(BaseModel):
+    passage_id: UUID
+    document_id: UUID
+    document_version: str = Field(pattern=r"^[0-9a-f]{64}$")
+    pdf_page: int = Field(ge=1)
+    printed_page_label: str | None = None
+    citation_label: str = Field(min_length=1)
+    excerpt: str = Field(min_length=1)
+
+
+class Source(BaseModel):
+    company: str
+    form_type: str
+    fiscal_year: int
+
+
+class ResolvedCitation(Citation):
+    citation_id: UUID | None = None
+    source: Source
+
+
 class ChatResponse(BaseModel):
     """Response payload from the chat agent."""
 
+    citations: list[ResolvedCitation] = Field(default_factory=list)
     response: str = Field(description="The agent's response to the user's message.")
     thread_id: str = Field(description="The conversation thread identifier for this interaction.")
     model_used: str = Field(description="Identifier of the model that generated the response.")
