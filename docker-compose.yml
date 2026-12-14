@@ -1,0 +1,16 @@
+services:
+  api:
+    build: .
+    image: sales-assist-bravo:latest
+    env_file:
+      - .env
+    # LM Studio listens on the Linux host's loopback interface.
+    network_mode: host
+    command: ["uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=10).close()"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s

@@ -1,0 +1,42 @@
+[project]
+name = "sales-assist-bravo"
+version = "0.1.0"
+description = "Bravo Capital Document Copilot"
+readme = "README.md"
+authors = [
+    { name = "comrade-sweet", email = "shivamkumbhar2007@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.20.1",
+    "docling-parse>=7.29.1",
+    "fastapi>=0.168.0",
+    "langchain-core>=1.9.4",
+    "langchain-openai>=1.8.9",
+    "langgraph>=1.3.3",
+    "langsmith>=0.16.12",
+    "pgvector>=0.5.1",
+    "psycopg[binary]>=3.3.10",
+    "pydantic-settings>=2.16.4",
+    "python-dotenv>=1.2.4",
+    "render>=1.14.0",
+    "slowapi>=0.1.10",
+    "sqlalchemy[asyncio]>=2.0,<2.1",
+    "supabase>=2.0,<3.0",
+    "typing-extensions>=4.16.0",
+    "uvicorn>=0.56.0",
+]
+
+[project.scripts]
+sales-assist-bravo = "sales_assist_bravo:main"
+
+[build-system]
+requires = ["uv_build>=0.13.15,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.26,<0.29",
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+]
