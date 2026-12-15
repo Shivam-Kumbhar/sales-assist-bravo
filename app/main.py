@@ -1,4 +1,5 @@
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
@@ -9,7 +10,6 @@ from langsmith import traceable
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
-from starlette.concurrency import run_in_threadpool
 
 from app.agent import ProductionAgent
 from app.cache import ResponseCache
@@ -17,13 +17,13 @@ from app.config import get_settings
 from app.models import (
     ChatRequest,
     ChatResponse,
+    CoverageResponse,
     HealthResponse,
 )
 from app.models import MetricResponse as MetricsResponse
 from app.monitoring import MetricsCollector, RequestTimer, get_logger
 from app.security import SecurityPipeline
 
-load_dotenv()
 logger = get_logger(__name__)
 
 
@@ -36,6 +36,7 @@ async def lifespan(app: FastAPI):
     """
     global security, cache, metrics, agent
 
+    load_dotenv()
     settings = get_settings()
 
     logger.info(
@@ -87,6 +88,14 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 async def health(request: Request) -> HealthResponse:
     """Report API liveness after startup."""
     return HealthResponse(environment=get_settings().app_env, version=app.version)
+
+
+@app.get("/coverage", response_model=CoverageResponse)
+@limiter.limit(get_settings().rate_limit)
+@traceable(name="coverage_endpoint", process_inputs=lambda inputs: {})
+async def coverage(request: Request) -> CoverageResponse:
+    """Return currently published companies, fiscal years, and forms in the database."""
+    return await agent.get_coverage()
 
 
 @app.get("/cache/stats")
@@ -159,12 +168,11 @@ async def _chat(request: Request, body: ChatRequest, thread_id: str):
         history = []
         if thread_id != "default":
             history = histories.get("history", context=thread_id) or []
-        # context = json.dumps([thread_id, history]) -- THIS LINE IS SKIPPING The cache because the context is different for every request, even if the message is the same. We want to cache based on the message content, not the thread context.
-        context = thread_id
+        context = json.dumps([thread_id, history])
         cached_response = cache.get(cleaned_message, context=context)
 
         if cached_response is not None:
-            response_text, model_used = cached_response
+            response_text, model_used, cached_citations, web_sources = cached_response
             metrics.record_request(latency_ms=timer.elapsed_ms, cache_hit=True)
 
             logger.info(
@@ -179,6 +187,8 @@ async def _chat(request: Request, body: ChatRequest, thread_id: str):
             if thread_id != "default":
                 histories.set("history", (history + [(cleaned_message, response_text)])[-20:], context=thread_id)
             return ChatResponse(
+                citations=cached_citations,
+                web_sources=web_sources,
                 response=response_text,
                 thread_id=thread_id,
                 model_used=model_used,
@@ -192,7 +202,7 @@ async def _chat(request: Request, body: ChatRequest, thread_id: str):
             for question, answer in history:
                 messages.extend([HumanMessage(content=question), AIMessage(content=answer)])
             messages.append(HumanMessage(content=cleaned_message))
-            result = await run_in_threadpool(agent.invoke, messages)
+            result = await agent.ainvoke(messages)
 
         except Exception as e:  # noqa: BLE001 - preserve the HTTP error boundary for agent failures.
             logger.error(
@@ -210,17 +220,23 @@ async def _chat(request: Request, body: ChatRequest, thread_id: str):
             raise HTTPException(status_code=500, detail="An error occurred while processing your request.")
 
         if result.get("error"):
+            logger.warning(
+                "Chat request failed",
+                extra={"extra_data": {"thread_id": thread_id, "error": result["error"]}},
+            )
             metrics.record_request(latency_ms=timer.elapsed_ms, error=True)
             raise HTTPException(status_code=502, detail=result["response"])
         response_text = result["response"]
         model_used = result["model_used"]
+        citations = result.get("citations", [])
+        web_sources = result.get("web_sources", [])
 
         # ---- Step 4: Output Validation ----
         validated_response, output_warnings = security.check_output(response_text)
         security_notes.extend(output_warnings)
 
         # ---- Step 5: Cache Store ----
-        cache.set(cleaned_message, (validated_response, model_used), context=context)
+        cache.set(cleaned_message, (validated_response, model_used, citations, web_sources), context=context)
         if thread_id != "default":
             histories.set("history", (history + [(cleaned_message, validated_response)])[-20:], context=thread_id)
 
@@ -258,6 +274,8 @@ async def _chat(request: Request, body: ChatRequest, thread_id: str):
     )
 
     return ChatResponse(
+        citations=citations,
+        web_sources=web_sources,
         response=validated_response,
         thread_id=thread_id,
         model_used=model_used,

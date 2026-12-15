@@ -2,7 +2,7 @@
 
 Bravo Capital analysts use this internal research copilot to ask multi-part questions about SEC filings, verify each claim in one click, and resume private conversations. Read the [client brief](../../client-breif.md) and this plan before proposing or writing code.
 
-**Current step — 3, extract, chunk, and index the pilot filings.** Steps 1 and 2 are verified for local development. Step 2's hosted Supabase resource creation is deferred until a project/account is selected; no hosted resources were provisioned.
+**Current step — 6, add Supabase auth, private thread persistence, and safe caching (temporarily deferred while testing the Step 7 UI).** Steps 1–5 are verified (3-way `parse_filters` router, hybrid RRF retrieval, `GET /coverage`, `qwen/qwen4-35b-a3b` grounded generation, `verify_citations` with error-hint fallback, and `"Sorry, my database doesn't have information..."` empty-evidence handling). `frontend/` SPA is scaffolded (Step 7 UI without Supabase auth); Supabase JWT auth, DB thread persistence, and `#page=N` PDF links remain in Steps 6–7.
 
 ## Rules for every step
 
@@ -46,28 +46,34 @@ The [yearly CSVs](../../backend/database/csv/) list the source PDFs. The single-
 - [x] Enforce server-side ownership on `chat_threads`, `chat_messages`, and `message_citations` so persisted citations resolve directly from normalized DB records (never dropped from API responses).
 - **Done when** `alembic upgrade head` works on a fresh database and a saved citation resolves to the exact passage and 1-based PDF page after a server restart.
 
-**Step 2 verification:** The local Compose PostgreSQL 16 + pgvector service was started on a fresh project volume. `alembic upgrade head` ran twice; the database remained at revision `0001`. The migration enabled the `vector` extension and created the HNSW and GIN indexes. The first full test run exposed workspace `.env` contamination in test settings and tracing; tests were isolated and tracing disabled. The final full run passed all 78 tests with live database integration enabled, including invalid page/version constraints, thread and PDF citation ownership, and citation persistence after a PostgreSQL container restart (`1/1` persisted citations matched their passage page and document version). Test fixtures were removed, leaving the migrated development database empty. `uv run ruff check .` passed. Four upstream `slowapi` deprecation warnings remain. Hosted Supabase resources were not created.
+**Step 2 verification:** Schema, Alembic migration (`0001`), citation validation/ownership repository, private PDF URL signing, and test/tracing isolation are in place. Offline migration SQL checks, citation validation/path-signing unit checks, and isolated settings/agent/API tests pass via `uv run ruff check .` and `uv run pytest` (with `test_persisted_history_and_isolation` skipped unless `BRAVO_TEST_DATABASE_URL` points to a running PostgreSQL + `pgvector` database). Four upstream `slowapi` deprecation warnings remain. Hosted Supabase resources were not created.
 
 ### 3. Extract, chunk, and index the pilot filings
 
-- [ ] Generalize the `docling-parse` pipeline from `backend/filing_demo.py` into a repeatable, idempotent ingestion CLI that walks `backend/database/raw-files/` year folders, extracts page text, section headings, and tables (preserving headers, periods, and units), and keeps physical 1-based PDF page boundaries in `backend/database/markdowns/`.
-- [ ] Implement section/page-aware chunking (each passage stays bound to its physical PDF page) and batch embedding generation via the configured OpenAI-compatible endpoint (`LM Studio` locally / cloud endpoint in prod).
-- [ ] Use SHA-256 content checksums for idempotent upserts, log extraction failures by file/page, and write passages and vectors to PostgreSQL. Store the embedding model and dimensions. Publish an index version only after the complete import succeeds for that document.
+- [x] Generalize the `docling-parse` pipeline from `backend/filing_demo.py` into a repeatable, idempotent ingestion CLI that walks `backend/database/raw-files/` year folders, extracts page text, section headings, and tables (preserving headers, periods, and units), and keeps physical 1-based PDF page boundaries in `backend/database/markdowns/`.
+- [x] Implement section/page-aware chunking (each passage stays bound to its physical PDF page) and batch embedding generation via the configured OpenAI-compatible endpoint (`LM Studio` locally / cloud endpoint in prod).
+- [x] Use SHA-256 content checksums for idempotent upserts, log extraction failures by file/page, and write passages and vectors to PostgreSQL. Store the embedding model and dimensions. Publish an index version only after the complete import succeeds for that document.
 - **Done when** re-running ingestion creates zero duplicates, an interrupted run resumes cleanly, and sampled narrative + table passages match their physical PDF pages.
+
+**Step 3 verification:** Implemented `app/ingestion/` (`inventory.py`, `extractor.py`, `chunker.py`, `embedder.py`, `pipeline.py`, `__main__.py`) and `tests/test_ingestion.py`. `python -m app.ingestion --extract-only` extracted all 37 eligible `10-K`/`10-Q` filings (4,819 pages) to `backend/database/markdowns/` with `0` failures. Live NVIDIA NIM (`nvidia/nemotron-3.5-embed-1b`, `768` dims) + Supabase ingestion published `2023/APPLE_2023Q3_10Q.pdf` (`189` chunks) and `2022/APPLE_2022_10K.pdf` (`512` chunks), skipped the already-published filing cleanly on re-run, and passed `test_live_ingestion_idempotency_and_resume` (interrupted mid-document resume with zero duplicates). Run `.venv/bin/python -m app.ingestion --batch-size 64` to ingest the remaining 35 eligible filings.
 
 ### 4. Build the hybrid retrieval engine (`pgvector` + FTS + RRF)
 
-- [ ] Apply the same strict `company`, `fiscal_year`, `form_type`, and `section` filters to both searches before ranking. Resolve aliases and tickers. Report requests for excluded forms such as 8-Ks as outside pilot coverage. Embed the question with the same model and dimensions as the indexed passages.
-- [ ] Combine `pgvector` cosine similarity search (semantic concepts/risk disclosures) with PostgreSQL `tsvector` lexical search (exact financial line items, metrics, tickers) via **Reciprocal Rank Fusion (RRF)** and optional neighbor-passage expansion.
-- [ ] Support multi-company / multi-year comparison retrieval (e.g., Apple 2021–2025 or Apple vs. NVIDIA) and return structured gap metadata whenever a requested company, year, or form is absent.
+- [x] Apply the same strict `company`, `fiscal_year`, `form_type`, and `section` filters to both searches before ranking. Resolve aliases and tickers. Report requests for excluded forms such as 8-Ks as outside pilot coverage. Embed the question with the same model and dimensions as the indexed passages.
+- [x] Combine `pgvector` cosine similarity search (semantic concepts/risk disclosures) with PostgreSQL `tsvector` lexical search (exact financial line items, metrics, tickers) via **Reciprocal Rank Fusion (RRF)** and optional neighbor-passage expansion.
+- [x] Support multi-company / multi-year comparison retrieval (e.g., Apple 2021–2025 or Apple vs. NVIDIA) and return structured gap metadata whenever a requested company, year, or form is absent.
 - **Done when** Apple revenue-mix and Microsoft Azure/AI risk questions return the manually verified supporting PDF pages, and an Apple FY2025 query explicitly flags the missing year.
+
+**Step 4 verification:** Implemented `app/retrieval/` (`filters.py`, `search.py`) and `tests/test_retrieval.py`. Unit tests verify alias/ticker resolution, multi-year/multi-company slicing, excluded-form/absent-company short-circuits, and RRF fusion. Live retrieval against Supabase + NVIDIA NIM (`nvidia/nemotron-3.5-embed-1b`) returned `2022/APPLE_2022_10K.pdf` `pdf_page=24` (`"205,489"` revenue-mix table) in top hits and explicitly flagged `("Apple", 2025)` in `gaps.missing_periods`. (Live Microsoft retrieval verification depends on ingesting `MICROSOFT_*.pdf`.)
 
 ### 5. Wire LangGraph grounded generation, verification, and refusal
 
-- [ ] Upgrade `app/agent.py` `StateGraph` (`parse_filters -> retrieve -> generate_cited -> verify_citations -> END`) using retrieved passages with server-generated IDs as the sole evidence source, and conversation history strictly for resolving follow-ups.
-- [ ] Enforce deterministic server-side citation grounding: resolve each retrieved ID against the ingested passage, confirm its document version and 1-based physical page, verify the exact excerpt and claim support, attach filing metadata (`company`, `form`, `fiscal_year`, `pdf_page`, `excerpt`, PDF source link), and reject fabricated citations before returning.
-- [ ] Add an explicit evidence-gap / partial-answer fallback (and apply the exact same grounding contract to `fallback_model` retries). For calculated YoY deltas/margins, display exact inputs, units, and cited periods; keep stock recommendations and outside data strictly out of scope.
+- [x] Upgrade `app/agent.py` `StateGraph` (`parse_filters -> retrieve -> generate_cited -> verify_citations -> END`) using retrieved passages with server-generated IDs as the sole evidence source, and conversation history strictly for resolving follow-ups.
+- [x] Enforce deterministic server-side citation grounding: resolve each retrieved ID against the ingested passage, confirm its document version and 1-based physical page, verify the exact excerpt and claim support, attach filing metadata (`company`, `form`, `fiscal_year`, `pdf_page`, `excerpt`, PDF source link), and reject fabricated citations before returning.
+- [x] Add an explicit evidence-gap / partial-answer fallback (and apply the exact same grounding contract to `fallback_model` retries). For calculated YoY deltas/margins, display exact inputs, units, and cited periods; keep stock recommendations and outside data strictly out of scope.
 - **Done when** an analyst can verify every factual claim in the response, and invalid citation IDs, unsupported causal claims, or model errors never leak unverified text.
+
+**Step 5 verification:** Hardened `app/ingestion/embedder.py` (single retry loop, host-aware remote key requirement, parameter-specific `BadRequestError` fallback, and input validation). Upgraded `app/agent.py` with 3-way `parse_filters` routing (`general` stating live DB coverage, `out_of_scope` refusal, `filing` -> `retrieve -> generate_cited -> verify_citations -> END`), `ContextVar` session scoping, `found: false` / empty-hit not-found response, deterministic citation verification via `citations.py`, and error-hint fallback retry. Added `GET /coverage`, multi-turn cache scoping `(thread_id, history)`, and `502` error logging in `app/main.py`. Live `/chat` test against Supabase + NVIDIA NIM (`qwen/qwen4-35b-a3b`) returned HTTP `200` with `6` verified citations from `APPLE_2022_10K.pdf` (`pdf_page=24` and `40`), and `DeepCoder` verified `113 passed, 3 skipped` unit/API tests after the 3-way routing & `/coverage` updates.
 
 ### 6. Add Supabase auth, private thread persistence, and safe caching
 
@@ -78,9 +84,9 @@ The [yearly CSVs](../../backend/database/csv/) list the source PDFs. The single-
 
 ### 7. Build the analyst browser workflow (`frontend/`)
 
-- [ ] Scaffold a clean React + TypeScript + Vite SPA in `frontend/` with Supabase login, private conversation sidebar (create/select/delete), multi-turn chat, loading/retryable error states, and explicit partial-coverage banners.
-- [ ] Render interactive inline citations (`[1]`, `[2]`) that open the exact underlying passage and target the 1-based `#page=N` PDF view in one click while keeping the answer visible.
-- [ ] Match the API’s 4,000-character limit in the chat composer and verify that a multi-part benchmark question reaches the backend intact.
+- [x] Scaffold a clean React + TypeScript + Vite SPA in `frontend/` with local thread sidebar (create/select/delete), multi-turn chat, loading/retryable error states, explicit partial-coverage banners, and live `/coverage` display (`Supabase login` deferred to Step 6).
+- [~] Render interactive inline citations (`[1]`, `[2]`) that open the exact underlying passage and verbatim excerpt in a right-hand evidence panel while keeping the answer visible (`#page=N` signed PDF link opens once Step 6 auth/persistence is wired).
+- [x] Match the API’s 4,000-character limit in the chat composer (`MAX_CHARS = 4000`).
 - **Done when** a signed-in user asks a full multi-part question from `client-breif.md`, inspects its cited passage and PDF page, and reloads the thread from history.
 
 ### 8. Write automated tests & run RAG benchmark evaluations

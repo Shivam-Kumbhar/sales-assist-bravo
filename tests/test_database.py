@@ -14,8 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.sql.dml import Insert
 
 from app.database import models, repository
-from app.database.citations import CitationError, validate_citation
+from app.database.citations import CitationError, resolve_citation, validate_citation
 from app.database.schema_v1 import schema
+from app.database.session import engine
 from app.models import Citation
 from app.storage import signed_citation_pdf
 
@@ -105,6 +106,7 @@ def test_resolved_passage(evidence):
         ("document_version", "b" * 64),
         ("pdf_page", 25),
         ("printed_page_label", "24"),
+        ("citation_label", " "),
         ("excerpt", "New models"),
         ("excerpt", " "),
     ],
@@ -116,9 +118,163 @@ def test_citation_mismatch(evidence, field, value):
         )
 
 
+def test_citation_model_rejects_blank_label_and_excerpt(evidence) -> None:
+    from pydantic import ValidationError
+
+    for field in ("citation_label", "excerpt"):
+        with pytest.raises(ValidationError):
+            Citation(**{**claim_for(evidence).model_dump(), field: "   "})
+
+
+def test_citation_populates_printed_page_label_when_omitted(evidence) -> None:
+    claim = claim_for(evidence).model_copy(update={"printed_page_label": None})
+    resolved = validate_citation(claim, evidence)
+    assert resolved.printed_page_label == "21"
+
+
 def test_missing_passage(evidence):
     with pytest.raises(CitationError, match="Unknown passage"):
         validate_citation(claim_for(evidence), None)
+
+
+def test_resolve_citation_queries_evidence_and_validates(evidence) -> None:
+    class FakeResult:
+        def __init__(self, row: dict[str, Any] | None) -> None:
+            self._row = row
+
+        def mappings(self) -> "FakeResult":
+            return self
+
+        def one_or_none(self) -> dict[str, Any] | None:
+            return self._row
+
+    class FakeDB:
+        def __init__(self, row: dict[str, Any] | None) -> None:
+            self._row = row
+
+        async def execute(self, query: Any) -> FakeResult:
+            return FakeResult(self._row)
+
+    resolved = asyncio.run(resolve_citation(FakeDB(evidence), claim_for(evidence)))
+    assert resolved.source.company == "Apple"
+    assert resolved.pdf_page == 24
+
+    with pytest.raises(CitationError, match="Unknown passage"):
+        asyncio.run(resolve_citation(FakeDB(None), claim_for(evidence)))
+
+    with pytest.raises(CitationError, match="Mismatched pdf_page"):
+        asyncio.run(
+            resolve_citation(
+                FakeDB(evidence), claim_for(evidence).model_copy(update={"pdf_page": 25})
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_path", ["/etc/passwd", "../secret.pdf", "dir/../secret.pdf", "dir\\..\\secret.pdf", "   "]
+)
+def test_signed_citation_pdf_rejects_unsafe_paths(bad_path: str) -> None:
+    class FakeResult:
+        def one(self) -> tuple[str, int]:
+            return bad_path, 24
+
+    class FakeDB:
+        async def execute(self, query: Any) -> FakeResult:
+            return FakeResult()
+
+    with pytest.raises(ValueError, match="private bucket object key"):
+        asyncio.run(signed_citation_pdf(FakeDB(), uuid4(), uuid4()))
+
+
+def test_signed_citation_pdf_rejects_empty_signed_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeResult:
+        def one(self) -> tuple[str, int]:
+            return "2022/APPLE_2022_10K.pdf", 24
+
+    class FakeDB:
+        async def execute(self, query: Any) -> FakeResult:
+            return FakeResult()
+
+    class FakeStorage:
+        def from_(self, bucket: str) -> "FakeStorage":
+            return self
+
+        async def create_signed_url(self, path: str, expires_in: int) -> dict[str, str]:
+            return {"signedURL": ""}
+
+    class FakeSupabaseClient:
+        storage = FakeStorage()
+
+    async def fake_client(url: str, key: str) -> FakeSupabaseClient:
+        return FakeSupabaseClient()
+
+    monkeypatch.setattr("app.storage.acreate_client", fake_client)
+
+    with pytest.raises(ValueError, match="empty signed URL"):
+        asyncio.run(signed_citation_pdf(FakeDB(), uuid4(), uuid4()))
+
+
+def test_list_thread_messages_with_citations_single_citation_query(evidence) -> None:
+    user_id, thread_id, message_id, citation_id = uuid4(), uuid4(), uuid4(), uuid4()
+    executed_queries = 0
+
+    class FakeResult:
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            self._rows = rows
+
+        def mappings(self) -> "FakeResult":
+            return self
+
+        def one(self) -> dict[str, Any]:
+            return self._rows[0]
+
+        def __iter__(self):
+            return iter(self._rows)
+
+    class FakeDB:
+        async def execute(self, query: Any) -> FakeResult:
+            nonlocal executed_queries
+            executed_queries += 1
+            if executed_queries == 1:
+                return FakeResult([{"id": thread_id, "user_id": user_id}])
+            if executed_queries == 2:
+                return FakeResult(
+                    [{"id": message_id, "thread_id": thread_id, "role": "assistant", "content": "A"}]
+                )
+            return FakeResult(
+                [
+                    {
+                        "citation_id": citation_id,
+                        "message_id": message_id,
+                        "passage_id": evidence["id"],
+                        "document_id": evidence["document_id"],
+                        "document_version": evidence["document_version"],
+                        "pdf_page": evidence["pdf_page"],
+                        "printed_page_label": evidence["printed_page_label"],
+                        "citation_label": "[1]",
+                        "excerpt": "new models",
+                        "evidence_id": evidence["id"],
+                        "evidence_content": evidence["content"],
+                        "evidence_document_id": evidence["document_id"],
+                        "evidence_pdf_page": evidence["pdf_page"],
+                        "evidence_printed_page_label": evidence["printed_page_label"],
+                        "evidence_document_version": evidence["document_version"],
+                        "evidence_company": evidence["company"],
+                        "evidence_form_type": evidence["form_type"],
+                        "evidence_fiscal_year": evidence["fiscal_year"],
+                    }
+                ]
+            )
+
+    history = asyncio.run(
+        repository.list_thread_messages_with_citations(FakeDB(), user_id, thread_id)
+    )
+    assert executed_queries == 3
+    assert len(history) == 1
+    assert history[0]["citations"][0].citation_id == citation_id
+    assert history[0]["citations"][0].source.company == "Apple"
 
 
 def test_offline_migration():
@@ -144,6 +300,8 @@ def test_offline_migration():
 
     assert models.passages.c.embedding.type.dim == get_settings().embedding_dimensions
     assert f"VECTOR({get_settings().embedding_dimensions})" in sql
+    for name in models.metadata.tables:
+        assert f"ALTER TABLE {name} ENABLE ROW LEVEL SECURITY" in sql
     command.downgrade(cfg, "0001:base", sql=True)
     for name in models.metadata.tables:
         assert f"DROP TABLE {name}" in output.getvalue()
@@ -160,7 +318,9 @@ def test_persisted_history_and_isolation(
     from app.config import get_settings
 
     monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv("SUPABASE_PDF_BUCKET", "filings")
     get_settings.cache_clear()
+    engine.cache_clear()
     signed_requests: list[tuple[str, str, int]] = []
 
     class FakeStorage:
@@ -195,6 +355,7 @@ def test_persisted_history_and_isolation(
         asyncio.run(check_history(url, evidence, signed_requests))
     finally:
         get_settings.cache_clear()
+        engine.cache_clear()
 
 
 async def check_migration_version(url: str) -> None:

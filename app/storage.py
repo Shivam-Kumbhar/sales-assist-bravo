@@ -23,16 +23,28 @@ async def signed_citation_pdf(
         .where(threads.c.user_id == user_id, citations.c.id == citation_id)
     )
     path, page = (await db.execute(query)).one()
-    if PurePosixPath(path).is_absolute() or ".." in path.split("/"):
+    if (
+        not path.strip()
+        or PurePosixPath(path).is_absolute()
+        or ".." in path.replace("\\", "/").split("/")
+    ):
         raise ValueError("Expected a private bucket object key")
     settings = get_settings()
     client = await acreate_client(
         settings.supabase_url, settings.supabase_service_role_key.get_secret_value()
     )
-    signed = await client.storage.from_(settings.supabase_pdf_bucket).create_signed_url(
-        path, 60
-    )
-    url = signed["signedURL"]
+    try:
+        signed = await client.storage.from_(settings.supabase_pdf_bucket).create_signed_url(
+            path, 60
+        )
+    finally:
+        for http_client in (
+            getattr(getattr(client, "_storage", None), "_client", None),
+            getattr(getattr(client, "auth", None), "_http_client", None),
+        ):
+            if http_client is not None and hasattr(http_client, "aclose"):
+                await http_client.aclose()
+    url = signed.get("signedURL")
     if not url:
         raise ValueError("Storage returned an empty signed URL")
     return f"{url}#page={page}"

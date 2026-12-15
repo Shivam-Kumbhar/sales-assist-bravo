@@ -41,6 +41,13 @@ class Citation(BaseModel):
     citation_label: str = Field(min_length=1)
     excerpt: str = Field(min_length=1)
 
+    @field_validator("citation_label", "excerpt")
+    @classmethod
+    def reject_blank_fields(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Must contain non-whitespace characters")
+        return value
+
 
 class Source(BaseModel):
     company: str
@@ -53,10 +60,16 @@ class ResolvedCitation(Citation):
     source: Source
 
 
+class WebSource(BaseModel):
+    title: str
+    url: str = Field(pattern=r"^https://www\.sec\.gov/Archives/edgar/data/")
+
+
 class ChatResponse(BaseModel):
     """Response payload from the chat agent."""
 
     citations: list[ResolvedCitation] = Field(default_factory=list)
+    web_sources: list[WebSource] = Field(default_factory=list)
     response: str = Field(description="The agent's response to the user's message.")
     thread_id: str = Field(description="The conversation thread identifier for this interaction.")
     model_used: str = Field(description="Identifier of the model that generated the response.")
@@ -106,3 +119,18 @@ class ErrorResponse(BaseModel):
     error: str
     details: str | None = None
     request_id: str | None = None
+
+
+class CompanyCoverage(BaseModel):
+    company: str
+    ticker: str
+    years: list[int]
+    forms: list[str]
+    filings: list[str]
+
+
+class CoverageResponse(BaseModel):
+    available: bool = True
+    total_filings: NonNegativeInt = 0
+    companies: list[CompanyCoverage] = Field(default_factory=list)
+    summary: str

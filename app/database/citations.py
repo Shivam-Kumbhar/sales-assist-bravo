@@ -25,6 +25,8 @@ def validate_citation(
         and claim.printed_page_label != evidence["printed_page_label"]
     ):
         raise CitationError("Mismatched printed page label")
+    if not claim.citation_label.strip():
+        raise CitationError("Citation label must not be blank")
     if not claim.excerpt.strip() or claim.excerpt not in evidence["content"]:
         raise CitationError("Excerpt must be a verbatim passage substring")
     data = claim.model_dump()

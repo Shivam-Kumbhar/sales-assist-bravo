@@ -36,6 +36,8 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("openai_model", "primary_model"),
     )
     fallback_model: str = Field(default_factory=lambda data: data["openai_model"])
+    analysis_model: str = "nvidia/nemotron-3-ultra-550b-a55b"
+    sec_user_agent: str = "Bravo Capital Document Copilot research"
 
     # LangSmith
     langchain_tracing_v2: bool = True
@@ -50,6 +52,16 @@ class Settings(BaseSettings):
     max_retries: NonNegativeInt = 3
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    @field_validator("database_url")
+    @classmethod
+    def normalize_database_url(cls, value: SecretStr) -> SecretStr:
+        raw = value.get_secret_value()
+        if raw.startswith("postgresql://"):
+            return SecretStr("postgresql+psycopg://" + raw[len("postgresql://") :])
+        if raw.startswith("postgres://"):
+            return SecretStr("postgresql+psycopg://" + raw[len("postgres://") :])
+        return value
 
     @field_validator("log_level")
     @classmethod

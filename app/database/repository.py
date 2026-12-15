@@ -7,8 +7,8 @@ from uuid import UUID, uuid4
 from sqlalchemy import RowMapping, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database.citations import resolve_citation
-from app.database.models import citations, messages, threads
+from app.database.citations import resolve_citation, validate_citation
+from app.database.models import citations, documents, messages, passages, threads
 from app.models import Citation, ResolvedCitation
 
 
@@ -47,15 +47,51 @@ async def list_thread_messages_with_citations(
         row["id"]: dict(row, citations=[])
         for row in (await db.execute(query)).mappings()
     }
+    if not history:
+        return []
     query = (
-        select(citations)
-        .select_from(citations.join(messages).join(threads))
-        .where(threads.c.user_id == user_id, threads.c.id == thread_id)
+        select(
+            citations.c.id.label("citation_id"),
+            citations.c.message_id,
+            citations.c.passage_id,
+            citations.c.document_id,
+            citations.c.document_version,
+            citations.c.pdf_page,
+            citations.c.printed_page_label,
+            citations.c.citation_label,
+            citations.c.excerpt,
+            passages.c.id.label("evidence_id"),
+            passages.c.content.label("evidence_content"),
+            passages.c.document_id.label("evidence_document_id"),
+            passages.c.pdf_page.label("evidence_pdf_page"),
+            passages.c.printed_page_label.label("evidence_printed_page_label"),
+            documents.c.sha256.label("evidence_document_version"),
+            documents.c.company.label("evidence_company"),
+            documents.c.form_type.label("evidence_form_type"),
+            documents.c.fiscal_year.label("evidence_fiscal_year"),
+        )
+        .select_from(
+            citations.join(passages, passages.c.id == citations.c.passage_id).join(
+                documents, documents.c.id == passages.c.document_id
+            )
+        )
+        .where(citations.c.message_id.in_(history))
         .order_by(citations.c.created_at, citations.c.id)
     )
     for row in (await db.execute(query)).mappings():
-        citation = await resolve_citation(db, Citation.model_validate(row))
-        citation.citation_id = row["id"]
+        evidence = {
+            "id": row["evidence_id"],
+            "content": row["evidence_content"],
+            "document_id": row["evidence_document_id"],
+            "pdf_page": row["evidence_pdf_page"],
+            "printed_page_label": row["evidence_printed_page_label"],
+            "document_version": row["evidence_document_version"],
+            "company": row["evidence_company"],
+            "form_type": row["evidence_form_type"],
+            "fiscal_year": row["evidence_fiscal_year"],
+        }
+        citation = validate_citation(Citation.model_validate(row), evidence)
+        citation.citation_id = row["citation_id"]
         history[row["message_id"]]["citations"].append(citation)
     return list(history.values())
 
@@ -97,6 +133,6 @@ async def save_cited_turn(
         await db.execute(
             update(threads)
             .where(threads.c.id == thread_id, threads.c.user_id == user_id)
-            .values(updated_at=func.now())
+            .values(updated_at=func.clock_timestamp())
         )
     return resolved
