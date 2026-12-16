@@ -1,0 +1,13 @@
+.git
+.venv
+.env
+.env.*
+__pycache__
+.pytest_cache
+.ruff_cache
+.vscode
+.agents
+.claude
+backend/database
+frontend/node_modules
+frontend/dist

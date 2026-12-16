@@ -1,10 +1,12 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from pathlib import Path
 from uuid import uuid4
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.staticfiles import StaticFiles
 from langchain_core.messages import AIMessage, HumanMessage
 from langsmith import traceable
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -282,3 +284,8 @@ async def _chat(request: Request, body: ChatRequest, thread_id: str):
         cached=False,
         processing_time_ms=round(timer.elapsed_ms),
     )
+
+
+_FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+if _FRONTEND_DIST.is_dir():
+    app.mount("/", StaticFiles(directory=_FRONTEND_DIST, html=True), name="frontend")

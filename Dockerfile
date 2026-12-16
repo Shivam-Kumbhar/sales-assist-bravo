@@ -10,6 +10,13 @@ COPY README.md ./
 COPY src/ ./src/
 RUN uv sync --locked --no-dev --no-editable
 
+FROM node:24-slim AS frontend-builder
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
 FROM python:3.14-slim
 WORKDIR /srv
 ENV PATH="/srv/.venv/bin:$PATH" \
@@ -21,6 +28,7 @@ COPY --from=builder /srv/.venv /srv/.venv
 COPY app/ ./app/
 COPY backend/alembic.ini ./backend/alembic.ini
 COPY backend/alembic/ ./backend/alembic/
+COPY --from=frontend-builder /frontend/dist ./frontend/dist
 USER api
 
 EXPOSE 8000
