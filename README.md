@@ -2,6 +2,8 @@
 
 An internal SEC filing research copilot for equity research analysts. Analysts ask plain-English multi-part questions across curated **10-K** and **10-Q** filings, get **claim-level verified citations** (`[1]`, `[2]`) tied to exact physical PDF pages and verbatim excerpts, and run **deterministic Python financial analysis** backed by live SEC EDGAR XBRL data.
 
+> **Demo Status:** Authentication is intentionally not integrated so anyone can clone and run the app quickly with their own keys; for that reason, the public hosted URL is deactivated to protect API quotas. Follow the Docker or Local Quickstart below to run it yourself.
+
 ---
 
 ## Key Capabilities
