@@ -17,11 +17,13 @@ flowchart TB
 
     subgraph QRY["2. Online Bounded Workflow RAG & Verification (Steps 4-5 Implemented; Step 6 Auth Pending)"]
         direction LR
-        Q["Analyst Question"] --> PF["parse_filters<br/>(Fast LLM 3-way router + filter extraction)"]
+        Q["Analyst Question"] --> PF["Planner / Router<br/>(Intent + Sub-Query Decomposition)"]
         PF -- "general / help / coverage" --> GEN_R["Natural Reply + DB Coverage<br/>(END)"]
         PF -- "out_of_scope" --> REF_R["Polite Refusal<br/>(END)"]
-        PF -- "filing" --> RET["Hybrid Retrieval<br/>pgvector HNSW + tsvector GIN + RRF"]
-        RET -- "no hits" --> NF_R["Sorry, database lacks info<br/>(END)"]
+        PF -- "filing (1 or more sub-queries)" --> RET["Hybrid Retrieval<br/>pgvector HNSW + tsvector GIN + RRF"]
+        RET -- "no hits" --> NF_R["Coverage notes plus any verified calculation<br/>(END)"]
+        RET -- "reconciled product mix" --> MIX["Python shares and percentage-point shifts"]
+        MIX --> RES
         RET -- "hits" --> GEN["generate_cited<br/>(Heavy Model: qwen/qwen4-35b-a3b)"]
         GEN --> VER["verify_citations<br/>(Python gate + error-hint fallback)"]
         VER -- "found: false" --> NF_R
@@ -30,22 +32,26 @@ flowchart TB
 
     DB --> RET
 
-    subgraph ANA["3. Web Search and Financial Analysis (Proposed)"]
+    subgraph ANA["3. Quantitative SEC Analysis & Hybrid Synthesis (Implemented)"]
         direction TB
-        LOOKUP["Current LLM decides what information is needed"] --> WEB["Web search finds original sources"]
-        WEB --> CHECK{"Enough verified data?"}
-        CHECK -- "No" --> MISSING["Explain which data is missing"]
+        LOOKUP["Planner / LLM decides data & method needed"] --> SRC{"Data source?"}
+        SRC -- "Product / segment filings" --> RET
+        SRC -- "Annual GAAP totals" --> WEB["SEC EDGAR XBRL (edgar_figures)"]
+        RET --> CHECK{"Enough verified data?"}
+        WEB --> CHECK
+        CHECK -- "No" --> MISSING["Explain missing data or fall back to filing RAG"]
         CHECK -- "Yes" --> MATH{"What kind of calculation?"}
-        MATH -- "Simple comparison or percentage change" --> PY["Python calculates the result"]
-        MATH -- "Complex calculation or forecast" --> BIG["Separate, larger NVIDIA model chooses the method"]
-        BIG --> RUN["Python runs the chosen method"]
-        RUN --> RESULT["Return the result, method, and assumptions"]
-        PY --> ANSWER["Current LLM explains the result and cites the sources"]
+        MATH -- "Compare or CAGR" --> PY["Python calculates the result"]
+        MATH -- "Forecast" --> BIG["Explicit method or analysis_llm picks linear/compound"]
+        BIG --> RUN["Python runs calculate()"]
+        RUN --> RESULT["Return result, method, and assumptions"]
+        PY --> ANSWER["Pure analysis returns the result. Hybrid appends cited narrative"]
         RESULT --> ANSWER
     end
 
-    PF -. "proposed analysis route" .-> LOOKUP
-    ANSWER -.-> RES
+    PF -. "analysis or hybrid (filing + math)" .-> LOOKUP
+    ANSWER -- "pure analysis" --> RES
+    ANSWER -- "hybrid" --> RET
 ```
 
 ---
@@ -68,24 +74,28 @@ flowchart TB
 
 ---
 
-## 2. Retrieval, Grounded Generation & UI (Implemented — Steps 4, 5 & Partial Step 7)
+## 2. Retrieval, Grounded Generation, Analysis & UI (Implemented — Steps 4, 5 & Partial Step 7)
 
-1. **3-Way Intent Routing & Filter Parsing — Fast Model (Step 5)**:
-   - `parse_filters` (`app/agent.py`) queries `get_coverage()` (`fetch_published_coverage`) and uses `self.fast_llm` (`nvidia/nemotron-3.5-lightning-30b-a3b` / `FALLBACK_MODEL`) to route every query:
+1. **Planner & Sub-Query Decomposition (`_parse_filters` in `app/agent.py`)**:
+   - Reuses nonempty published coverage and exact company/year/form tuples for 30 seconds per agent. Concurrent refreshes share a lock. Caller-supplied database sessions bypass this cache. The router uses `fallback_llm` (`FALLBACK_MODEL`) for fast simple turns and escalates complex/multi-part questions to `primary_llm`:
      - **`general`**: Greetings, thanks, help, or coverage questions → natural reply stating all indexed companies, years, and forms (`END`).
-     - **`out_of_scope`**: Stock picks, buy/sell/hold advice, external news → polite refusal (`END`).
-     - **`filing`**: Extracts `company`/ticker aliases, `fiscal_years`, `form_types`, and `sections`, resolving multi-turn pronouns from history.
-2. **Hybrid Search + RRF (Step 4)**:
+     - **`out_of_scope`**: Stock picks, buy/sell/hold advice, stock price targets/predictions, external news → polite refusal (`END`).
+     - **`analysis`**: Pure quantitative SEC comparisons, CAGR, or next-year forecasts over annual GAAP totals (`edgar_figures`) or a single product table (`product_sales`). Segment and multi-product calculations fall back to filing research on `needs_filing`, incompatible plans or unverifiable product rows.
+     - **`hybrid`**: Separates annual comparisons, CAGR or forecasts from explanations and risks. Python retains the verified calculation and sources, then appends the cited narrative or a coverage note. EDGAR issuer lookups run concurrently in plan order. Annual 10-K flows tagged FY or Q4 must still span 350–380 days and pass filing-date, accession and uniqueness checks.
+     - **`filing`**: Extracts 1–4 focused `sub_queries` (`company`/ticker aliases, `fiscal_years`, `form_types`, `sections`), resolving multi-turn pronouns from history. Section filters come from the question. On follow-ups, the calculation planner receives prior user questions and resolved intent without previous assistant answers. For product mix, when a retrieved table reconciles across the covered years, `sales_mix` computes each category share and its change in percentage points with a citation to the table.
+2. **Hybrid Search + RRF (`app/retrieval/search.py`)**:
    - Applies identical metadata filters (`is_published = true`, `company`, `fiscal_year`, `form_type`, `section`) to both legs:
      - **Semantic**: `pgvector` cosine distance (`embedding <=> query_vector`, embedded with `input_type="query"`).
      - **Lexical**: PostgreSQL `tsvector` (`search_vector @@ websearch_to_tsquery('english', ...)`).
    - Merges ranks 1:1 via **Reciprocal Rank Fusion (RRF)**: `score = 1 / (60 + rank_semantic) + 1 / (60 + rank_lexical)`, with batched `passage_index ± 1` neighbor expansion.
-   - Short-circuits empty coverage or absent forms (`8-K`) and returns *"Sorry, my database doesn't have information matching that request."* when no matching evidence exists.
-3. **Grounded Generation & Deterministic Citation Gate — Heavy Model + Python (Step 5)**:
+   - A SQL `UNION ALL` batches semantic and lexical rankings across company/year slices per query. Round-robin selection balances the slices before the final hit limit. Neighboring passages and same-page financial headers retain their own page and citation IDs. They follow ranked hits within a shared 8,000-character budget, excluding repeated passage IDs. An unambiguous year header on the same document page supplies column order for split rows.
+   - `retrieve_many` embeds multi-part sub-queries in a single batch, balances hits round-robin via `interleave_passages`, and merges `CoverageGap` warnings; short-circuits empty coverage or absent forms (`8-K`).
+3. **Grounded Generation, Analysis & Citation Gate — Heavy Model + Python (`app/agent.py` & `app/analysis.py`)**:
    - `generate_cited` uses `self.primary_llm` (`qwen/qwen4-35b-a3b`) with `enable_thinking: False` on NVIDIA NIM.
-   - `verify_citations` enforces `validate_citation` / `resolve_citation` (`app/database/citations.py`), accepts `{"found": false}` as a clean not-found reply, and retries once via `try_fallback` with the exact verification error hint if needed.
+   - `verify_citations` checks inline labels, SEC indices and any model-supplied excerpts against the selected page-bound passages. It uses `validate_citation` / batched `resolve_citations` (`app/database/citations.py`), preserves SEC `web_sources`, accepts `{"found": false}` cleanly (keeping verified hybrid math if present), and retries once via `try_fallback` with the exact verification error hint if needed.
+   - Forecast projections honor explicit user method (`linear` / `compound` / `cagr`) or consult `analysis_llm` with a 10-second deadline, normalized parsing and `primary_llm` backup, while Python owns all math in `calculate()`.
 4. **API & Frontend (Step 5 + Partial Step 7)**:
    - `app/main.py` exposes `GET /coverage` and `POST /chat` (multi-turn cache key `json.dumps([thread_id, history])`, preserving citations on cache hits and logging `502` error details).
-   - `frontend/` (React + TypeScript + Vite) renders the 3-pane UI: sidebar threads + live `/coverage` panel, chat with clickable `[1]`/`[2]` pills and 4,000-char composer, and right evidence drawer.
+   - `frontend/` (React + TypeScript + Vite) renders the 3-pane UI: sidebar threads + live `/coverage` panel, chat with clickable `[1]`/`[2]` pills and 4,000-char composer, inline SEC links, coverage banners and a right evidence drawer. Retries reuse the original question in its thread.
 5. **Auth, DB History Persistence & Signed PDFs (Pending — Step 6)**:
    - `app/database/repository.py` and `app/storage.py` (`signed_citation_pdf`) are built and tested; wiring Supabase JWT auth, `/threads` persistence, and `#page=N` PDF links in `/chat` and `frontend/` remains for Step 6.

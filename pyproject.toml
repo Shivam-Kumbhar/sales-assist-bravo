@@ -16,7 +16,6 @@ dependencies = [
     "langchain-openai>=1.8.9",
     "langgraph>=1.3.3",
     "langsmith>=0.16.12",
-    "npm>=0.1.1",
     "pgvector>=0.5.1",
     "psycopg[binary]>=3.3.10",
     "pydantic-settings>=2.16.4",

@@ -145,8 +145,8 @@ def test_resolve_citation_queries_evidence_and_validates(evidence) -> None:
         def mappings(self) -> "FakeResult":
             return self
 
-        def one_or_none(self) -> dict[str, Any] | None:
-            return self._row
+        def __iter__(self):
+            return iter([] if self._row is None else [self._row])
 
     class FakeDB:
         def __init__(self, row: dict[str, Any] | None) -> None:

@@ -1,9 +1,23 @@
-import { Fragment, useEffect, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import './App.css'
-import type { ChatMessage, ChatResponse, CoverageResponse, ResolvedCitation, Thread } from './types'
+import type { ChatMessage, ChatResponse, CoverageResponse, ResolvedCitation, Thread, WebSource } from './types'
 
 const MAX_CHARS = 4000
 const STORAGE_KEY = 'bravo_copilot_threads_v1'
+
+let coverageRequest: Promise<CoverageResponse> | undefined
+
+function loadCoverage() {
+  coverageRequest ??= fetch('/coverage')
+    .then(async (res) => {
+      if (!res.ok) throw new Error(`Coverage request failed (${res.status})`)
+      return (await res.json()) as CoverageResponse
+    })
+    .finally(() => {
+      coverageRequest = undefined
+    })
+  return coverageRequest
+}
 
 function newThread(): Thread {
   return { id: crypto.randomUUID(), title: 'New conversation', messages: [] }
@@ -23,31 +37,27 @@ function loadThreads(): Thread[] {
 }
 
 function splitCoverageNote(text: string): { body: string; coverageNote: string | null } {
-  const idx = text.lastIndexOf('\n\nCoverage notes:')
-  if (idx === -1) return { body: text, coverageNote: null }
-  return {
-    body: text.slice(0, idx),
-    coverageNote: text.slice(idx + 2).replace(/^Coverage notes:\s*/, ''),
-  }
+  const match = /\n\nCoverage notes?:\s*([\s\S]+)$/.exec(text)
+  return match
+    ? { body: text.slice(0, match.index), coverageNote: match[1] }
+    : { body: text, coverageNote: null }
 }
 
 export function App() {
   const [threads, setThreads] = useState<Thread[]>(loadThreads)
   const [activeId, setActiveId] = useState<string>(() => threads[0].id)
   const [input, setInput] = useState('')
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [pendingId, setPendingId] = useState<string | null>(null)
+  const [error, setError] = useState<{ threadId: string; message: string; question: string } | null>(null)
+  const messagesRef = useRef<HTMLDivElement>(null)
+  const loading = pendingId !== null
   const [selectedCitation, setSelectedCitation] = useState<ResolvedCitation | null>(null)
   const [coverage, setCoverage] = useState<CoverageResponse | null>(null)
   const [coverageLoading, setCoverageLoading] = useState(true)
 
   useEffect(() => {
     let active = true
-    fetch('/coverage')
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`Coverage request failed (${res.status})`)
-        return (await res.json()) as CoverageResponse
-      })
+    loadCoverage()
       .then((data) => {
         if (active) setCoverage(data)
       })
@@ -79,24 +89,28 @@ export function App() {
 
   const activeThread = threads.find((t) => t.id === activeId) ?? threads[0]
 
+  useEffect(() => {
+    const pane = messagesRef.current
+    if (pane) pane.scrollTop = pane.scrollHeight
+  }, [activeThread, error, pendingId])
+
+  function selectThread(id: string) {
+    setActiveId(id)
+    setSelectedCitation(null)
+  }
+
   function createThread() {
     const t = newThread()
     setThreads((prev) => [t, ...prev])
-    setActiveId(t.id)
-    setSelectedCitation(null)
-    setError(null)
+    selectThread(t.id)
   }
 
   function deleteThread(id: string) {
-    setThreads((prev) => {
-      const remaining = prev.filter((t) => t.id !== id)
-      const next = remaining.length > 0 ? remaining : [newThread()]
-      if (id === activeId) {
-        setActiveId(next[0].id)
-        setSelectedCitation(null)
-      }
-      return next
-    })
+    const remaining = threads.filter((t) => t.id !== id)
+    const next = remaining.length > 0 ? remaining : [newThread()]
+    setThreads(next)
+    if (id === activeId) selectThread(next[0].id)
+    if (error?.threadId === id) setError(null)
   }
 
   async function sendMessage(overrideText?: string) {
@@ -104,22 +118,23 @@ export function App() {
     if (!trimmed || trimmed.length > MAX_CHARS || loading) return
 
     setError(null)
-    if (!overrideText) setInput('')
+    if (!overrideText) {
+      setInput('')
+      const userMsg: ChatMessage = { id: crypto.randomUUID(), role: 'user', content: trimmed }
+      setThreads((prev) =>
+        prev.map((t) =>
+          t.id === activeThread.id
+            ? {
+                ...t,
+                title: t.messages.length === 0 ? trimmed.slice(0, 42) : t.title,
+                messages: [...t.messages, userMsg],
+              }
+            : t,
+        ),
+      )
+    }
 
-    const userMsg: ChatMessage = { id: crypto.randomUUID(), role: 'user', content: trimmed }
-    setThreads((prev) =>
-      prev.map((t) =>
-        t.id === activeThread.id
-          ? {
-              ...t,
-              title: t.messages.length === 0 ? trimmed.slice(0, 42) : t.title,
-              messages: [...t.messages, userMsg],
-            }
-          : t,
-      ),
-    )
-
-    setLoading(true)
+    setPendingId(activeThread.id)
     try {
       const res = await fetch('/chat', {
         method: 'POST',
@@ -147,19 +162,30 @@ export function App() {
       )
       setSelectedCitation(data.citations[0] ?? null)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to reach copilot')
+      setError({
+        threadId: activeThread.id,
+        question: trimmed,
+        message: err instanceof Error ? err.message : 'Unable to reach copilot',
+      })
     } finally {
-      setLoading(false)
+      setPendingId(null)
     }
   }
 
-  function renderCitedText(text: string, citations: ResolvedCitation[] = []) {
+  function renderCitedText(text: string, citations: ResolvedCitation[] = [], sources: WebSource[] = []) {
     const byLabel = new Map<string, ResolvedCitation>()
     for (const c of citations) {
       if (!byLabel.has(c.citation_label)) byLabel.set(c.citation_label, c)
     }
-    const parts = text.split(/(\[\d+\])/g)
+    const parts = text.split(/(\[(?:SEC )?\d+\])/g)
     return parts.map((part, idx) => {
+      const source = part.startsWith('[SEC ') ? sources[Number(part.slice(5, -1)) - 1] : null
+      if (source) {
+        return (
+          <a key={idx} className="cite-pill" href={source.url} title={source.title}
+            target="_blank" rel="noopener noreferrer">{part}</a>
+        )
+      }
       const match = byLabel.get(part)
       if (!match) return <Fragment key={idx}>{part}</Fragment>
       const isActive = selectedCitation?.citation_label === match.citation_label &&
@@ -188,7 +214,7 @@ export function App() {
         <div className="thread-list">
           {threads.map((t) => (
             <div key={t.id} className={`thread-item ${t.id === activeThread.id ? 'active' : ''}`}>
-              <button type="button" className="thread-select" onClick={() => setActiveId(t.id)}>
+              <button type="button" className="thread-select" onClick={() => selectThread(t.id)}>
                 {t.title}
               </button>
               <button
@@ -229,7 +255,7 @@ export function App() {
       </aside>
 
       <main className="chat-pane">
-        <div className="messages">
+        <div className="messages" ref={messagesRef}>
           {activeThread.messages.length === 0 && (
             <div className="empty-state">
               <h2>SEC Filing Research Copilot</h2>
@@ -267,7 +293,7 @@ export function App() {
             return (
               <div key={msg.id} className={`message ${msg.role}`}>
                 <div className="msg-role">{msg.role === 'user' ? 'Analyst' : 'Copilot'}</div>
-                <div className="msg-body">{renderCitedText(body, msg.citations)}</div>
+                <div className="msg-body">{renderCitedText(body, msg.citations, msg.webSources)}</div>
                 {coverageNote && <div className="coverage-banner">Coverage: {coverageNote}</div>}
                 {msg.citations && msg.citations.length > 0 && (
                   <div className="cite-bar">
@@ -285,7 +311,7 @@ export function App() {
                   </div>
                 )}
                 {msg.webSources?.map((source, i) => (
-                  <div className="cite-bar" key={source.title}>
+                  <div className="cite-bar" key={`${source.url}-${i}`}>
                     <a className="cite-chip" href={source.url} target="_blank" rel="noopener noreferrer">
                       [SEC {i + 1}] {source.title} ↗
                     </a>
@@ -300,17 +326,11 @@ export function App() {
             )
           })}
 
-          {loading && <div className="status-note">Searching filings and verifying citations…</div>}
-          {error && (
-            <div className="error-banner">
-              <span>{error}</span>
-              <button
-                type="button"
-                onClick={() => {
-                  const lastUser = [...activeThread.messages].reverse().find((m) => m.role === 'user')
-                  if (lastUser) void sendMessage(lastUser.content)
-                }}
-              >
+          {pendingId === activeId && <div className="status-note">Searching filings and verifying citations…</div>}
+          {error?.threadId === activeId && (
+            <div className="error-banner" role="alert">
+              <span>{error.message}</span>
+              <button type="button" disabled={loading} onClick={() => void sendMessage(error.question)}>
                 Retry
               </button>
             </div>
@@ -348,7 +368,7 @@ export function App() {
         </form>
       </main>
 
-      {selectedCitation && (
+      {selectedCitation && activeThread.messages.some((m) => m.citations?.includes(selectedCitation)) && (
         <aside className="evidence-pane">
           <div className="evidence-header">
             <strong>Source Evidence</strong>

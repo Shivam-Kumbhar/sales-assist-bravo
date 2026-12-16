@@ -42,6 +42,10 @@ _EXTRA_COMPANY_ALIASES: dict[str, str] = {
     "GOOGLE": "Alphabet",
     "NVDA": "NVIDIA",
     "NVIDIA": "NVIDIA",
+    "TSLA": "Tesla",
+    "TESLA": "Tesla",
+    "META": "Meta",
+    "META PLATFORMS": "Meta",
 }
 
 _CORP_SUFFIXES = frozenset(
@@ -55,14 +59,22 @@ _COMPANY_LOOKUP: dict[str, str] = {
     **{v[1].upper(): v[0] for v in COMPANY_ALIASES.values()},
     **_EXTRA_COMPANY_ALIASES,
 }
+_COMPANY_TO_TICKER: dict[str, str] = {
+    **{company: ticker for company, ticker in COMPANY_ALIASES.values()},
+    "Amazon": "AMZN",
+    "Alphabet": "GOOGL",
+    "NVIDIA": "NVDA",
+    "Tesla": "TSLA",
+    "Meta": "META",
+}
 
 _COMPANY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     (re.compile(rf"\b{re.escape(alias)}\b", re.IGNORECASE), canonical)
     for alias, canonical in sorted(_COMPANY_LOOKUP.items(), key=lambda kv: -len(kv[0]))
 )
 
-_YEAR_RANGE_RE = re.compile(r"\b(20\d{2})\s*(?:[-–—]|to|through)\s*(20\d{2})\b", re.IGNORECASE)
-_YEAR_RE = re.compile(r"\b(20\d{2})\b")
+_YEAR_RANGE_RE = re.compile(r"\b(?:FY|fiscal\s+)?(20\d{2})\s*(?:[-–—]|to|through)\s*(?:FY|fiscal\s+)?(20\d{2})\b", re.IGNORECASE)
+_YEAR_RE = re.compile(r"\b(?:FY)?(20\d{2})\b", re.IGNORECASE)
 _FORM_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b10-?Ks?\b", re.IGNORECASE), "10-K"),
     (re.compile(r"\b10-?Qs?\b", re.IGNORECASE), "10-Q"),
@@ -97,6 +109,15 @@ def resolve_company_alias(name_or_ticker: str) -> str:
         if compact in _COMPANY_LOOKUP:
             return _COMPANY_LOOKUP[compact]
     return name_or_ticker.strip()
+
+
+def resolve_company_ticker(name_or_ticker: str) -> str:
+    """Resolve a company name or alias to its canonical uppercase US stock ticker."""
+    canonical = resolve_company_alias(name_or_ticker)
+    if ticker := _COMPANY_TO_TICKER.get(canonical):
+        return ticker
+    cleaned = re.sub(r"[^A-Za-z.-]+", "", name_or_ticker).upper()
+    return cleaned or name_or_ticker.strip().upper()
 
 
 def normalize_form_types(forms: Sequence[str]) -> tuple[str, ...]:
@@ -222,4 +243,14 @@ def summarize_coverage_gap(
         missing_companies=missing_companies,
         missing_periods=tuple(missing_periods),
         warnings=tuple(warnings),
+    )
+
+
+def merge_coverage_gaps(gaps: Sequence[CoverageGap]) -> CoverageGap:
+    """Combine multiple CoverageGap reports into one deduplicated summary."""
+    return CoverageGap(
+        excluded_forms=tuple(dict.fromkeys(f for g in gaps for f in g.excluded_forms)),
+        missing_companies=tuple(dict.fromkeys(c for g in gaps for c in g.missing_companies)),
+        missing_periods=tuple(dict.fromkeys(p for g in gaps for p in g.missing_periods)),
+        warnings=tuple(dict.fromkeys(w for g in gaps for w in g.warnings)),
     )

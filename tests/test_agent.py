@@ -1,5 +1,8 @@
+import asyncio
 import json
+import os
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -86,6 +89,24 @@ def grounded_setup(monkeypatch, clean_settings_env):
 
     with tracing_context(enabled=False):
         yield constructor, primary, fallback, retriever
+
+
+def test_product_comparison_reuses_one_verified_row(grounded_setup):
+    _, primary, router, retriever = grounded_setup
+    router.ainvoke.return_value = AIMessage(content='{"route":"analysis"}')
+    primary.ainvoke.return_value = AIMessage(
+        content='{"operation":"compare","metric":"revenue","product":"iPhone",'
+        '"tickers":["AAPL"],"years":[2021,2022]}'
+    )
+    result = _sample_retrieval()
+    row = "| iPhone | $ 205,489 | $ 191,973 |"
+    table = f"Net sales (in millions)\n| | 2022 | 2021 |\n| --- | --- | --- |\n{row}"
+    retriever.retrieve.return_value = replace(result, hits=(replace(result.hits[0], content=table),))
+    agent = ProductionAgent(retriever=retriever, session_factory=_noop_session)
+    state = agent.invoke("Compare Apple iPhone sales for 2021 and 2022.")
+    assert [c.excerpt for c in state["citations"]] == [row]
+    assert "FY2021: $191,973 million [1]" in state["response"]
+    assert "FY2022: $205,489 million [1]" in state["response"]
 
 
 def test_primary_grounded_response_with_citations(grounded_setup):
@@ -321,6 +342,32 @@ def test_general_greeting_and_coverage_query_route_via_fast_model(grounded_setup
     primary.ainvoke.assert_not_called()
 
 
+def test_live_tesla_forecast_routing():
+    if os.getenv("BRAVO_LIVE_ROUTER_TEST") != "1":
+        pytest.skip("Set BRAVO_LIVE_ROUTER_TEST=1 to exercise the configured fast model")
+
+    async def check():
+        agent = ProductionAgent()
+        forecast = (
+            "Use Tesla’s FY2019–FY2023 annual revenue to project FY2024 revenue. "
+            "Show the five inputs, the calculation, and the SEC sources."
+        )
+        cases = [
+            (forecast, "analysis"),
+            ("Predict Tesla’s stock price next year", "out_of_scope"),
+            ("Should we buy Tesla?", "out_of_scope"),
+        ]
+        for question, expected in cases:
+            # Stop before SEC lookup or calculation so only routing affects this check.
+            state = await agent.graph.ainvoke(
+                {"messages": [HumanMessage(content=question)]},
+                interrupt_after=["parse_filters"],
+            )
+            assert state["route"] == expected, question
+
+    asyncio.run(check())
+
+
 def test_llm_out_of_scope_route_refuses_without_retrieval(grounded_setup):
     _, primary, fallback, retriever = grounded_setup
     fallback.ainvoke.return_value = AIMessage(
@@ -412,7 +459,7 @@ def test_empty_database_returns_clear_not_found_message(grounded_setup):
     assert res["citations"] == []
     primary.ainvoke.assert_not_called()
 
-    # Unknown company with a year still goes through fast_llm so the company filter isn't dropped.
+    # The router must keep the company filter even for an unknown company.
     fallback.ainvoke.reset_mock()
     fallback.ainvoke.return_value = AIMessage(
         content=json.dumps(
@@ -537,3 +584,456 @@ def test_router_sanitization_and_insufficient_evidence_flag(grounded_setup):
     assert retried["error"] is None
     assert retried["retry_count"] == 1
     assert len(retried["citations"]) == 1
+
+
+def test_complex_query_subqueries_and_hybrid_bridge(grounded_setup, monkeypatch):
+    from decimal import Decimal
+
+    from app.analysis import Figure
+    from app.models import WebSource
+
+    _, primary, fallback, retriever = grounded_setup
+    hit_apple = _sample_retrieval().hits[0]
+    hit_msft = replace(
+        hit_apple,
+        passage_id=uuid4(),
+        company="Microsoft",
+        ticker="MSFT",
+        fiscal_year=2022,
+        content="Azure revenue grew strongly on enterprise cloud migration.",
+    )
+    retriever.retrieve.side_effect = [
+        RetrievalResult(
+            filters=RetrievalFilters(query="Apple", companies=("Apple",), fiscal_years=(2022,)),
+            hits=(hit_apple,),
+            gaps=CoverageGap(),
+        ),
+        RetrievalResult(
+            filters=RetrievalFilters(query="Microsoft", companies=("Microsoft",), fiscal_years=(2022,)),
+            hits=(hit_msft,),
+            gaps=CoverageGap(),
+        ),
+    ]
+
+    complex_question = (
+        "Compare Apple and Microsoft FY2022 revenue, and explain what drove Apple's iPhone "
+        "performance and Microsoft's cloud growth?"
+    )
+    primary.ainvoke.side_effect = [
+        AIMessage(
+            content=json.dumps(
+                {
+                    "route": "hybrid",
+                    "sub_queries": [
+                        {"query": "Apple iPhone performance", "companies": ["Apple"], "fiscal_years": [2022]},
+                        {"query": "Microsoft cloud growth", "companies": ["Microsoft"], "fiscal_years": [2022]},
+                    ],
+                }
+            )
+        ),
+        AIMessage(
+            content=json.dumps(
+                {
+                    "metric": "revenue",
+                    "operation": "compare",
+                    "tickers": ["AAPL", "MSFT"],
+                    "years": [2022],
+                }
+            )
+        ),
+        AIMessage(
+            content=json.dumps(
+                {
+                    "found": True,
+                    "answer": "Revenue differed [SEC 1][SEC 2]; iPhone grew [1] and Azure expanded [2].",
+                    "claims": [
+                        {
+                            "citation_label": "[1]",
+                            "passage_index": 1,
+                            "excerpt": "iPhone net sales were $205,489 million in 2022.",
+                        },
+                        {
+                            "citation_label": "[2]",
+                            "passage_index": 2,
+                            "excerpt": "Azure revenue grew strongly on enterprise cloud migration.",
+                        },
+                    ],
+                }
+            )
+        ),
+    ]
+    sources = [
+        WebSource(title="AAPL 10-K", url="https://www.sec.gov/Archives/edgar/data/1/a"),
+        WebSource(title="MSFT 10-K", url="https://www.sec.gov/Archives/edgar/data/2/m"),
+    ]
+    figures = [
+        Figure("AAPL", 2022, Decimal(394328), "[SEC 1]"),
+        Figure("MSFT", 2022, Decimal(198270), "[SEC 2]"),
+    ]
+    monkeypatch.setattr("app.agent.edgar_figures", AsyncMock(return_value=(figures, sources)))
+
+    agent = ProductionAgent(retriever=retriever, session_factory=_noop_session)
+    res = agent.invoke(complex_question)
+
+    fallback.ainvoke.assert_not_called()
+    assert retriever.retrieve.await_count == 2
+    assert len(res["citations"]) == 2
+    assert res["web_sources"] == sources
+    assert "VERIFIED COMPUTATION" in primary.ainvoke.call_args.args[0][-1].content
+
+
+def test_analysis_needs_filing_fallback_and_explicit_forecast_method(grounded_setup, monkeypatch):
+    from decimal import Decimal
+
+    from app.analysis import Figure
+    from app.models import WebSource
+
+    _, primary, fallback, retriever = grounded_setup
+    fallback.ainvoke.side_effect = [
+        AIMessage(content=json.dumps({"route": "analysis"})),
+    ]
+    primary.ainvoke.side_effect = [
+        AIMessage(content=json.dumps({"unsupported": True, "reason": "needs_filing"})),
+        AIMessage(
+            content=json.dumps(
+                {
+                    "answer": "iPhone revenue was $205,489 million [1].",
+                    "claims": [
+                        {
+                            "citation_label": "[1]",
+                            "passage_index": 1,
+                            "excerpt": "iPhone net sales were $205,489 million in 2022.",
+                        }
+                    ],
+                }
+            )
+        ),
+    ]
+    agent = ProductionAgent(retriever=retriever, session_factory=_noop_session)
+    fallback_res = agent.invoke("Compare Apple segment margins in 2022")
+    assert fallback_res["error"] is None
+    assert len(fallback_res["citations"]) == 1
+
+    # Explicit compound method succeeds even if analysis_llm fails or omits method.
+    fallback.ainvoke.side_effect = [AIMessage(content=json.dumps({"route": "analysis"}))]
+    primary.ainvoke.side_effect = [
+        AIMessage(
+            content=json.dumps(
+                {
+                    "metric": "revenue",
+                    "operation": "forecast",
+                    "method": "cagr",
+                    "tickers": ["Costco"],
+                    "years": [2021, 2022, 2023],
+                }
+            )
+        )
+    ]
+    monkeypatch.setattr(
+        "app.agent.edgar_figures",
+        AsyncMock(
+            return_value=(
+                [
+                    Figure("COST", 2021, Decimal(100), "[SEC 1]"),
+                    Figure("COST", 2022, Decimal(110), "[SEC 2]"),
+                    Figure("COST", 2023, Decimal(121), "[SEC 3]"),
+                ],
+                [WebSource(title="COST", url="https://www.sec.gov/Archives/edgar/data/1/c")],
+            )
+        ),
+    )
+    compound_res = agent.invoke("Forecast Costco revenue with compound growth")
+    assert "Method: compound projection." in compound_res["response"]
+    assert "FY2024 projection: $133.10 million" in compound_res["response"]
+
+
+def test_hybrid_missing_local_passages_keeps_verified_edgar_result(grounded_setup, monkeypatch):
+    from decimal import Decimal
+
+    from app.analysis import Figure
+    from app.models import WebSource
+
+    _, primary, _fallback, retriever = grounded_setup
+    retriever.retrieve.return_value = RetrievalResult(
+        filters=RetrievalFilters(query="Tesla risks", companies=("Tesla",), fiscal_years=(2023,)),
+        hits=(),
+        gaps=CoverageGap(
+            missing_companies=("Tesla",),
+            warnings=("Company coverage missing from published corpus: Tesla.",),
+        ),
+    )
+    primary.ainvoke.side_effect = [
+        AIMessage(
+            content=json.dumps(
+                {
+                    "route": "hybrid",
+                    "sub_queries": [{"query": "Tesla risks", "companies": ["Tesla"], "fiscal_years": [2023]}],
+                }
+            )
+        ),
+        AIMessage(
+            content=json.dumps(
+                {
+                    "metric": "revenue",
+                    "operation": "forecast",
+                    "method": "linear",
+                    "tickers": ["TSLA"],
+                    "years": [2021, 2022, 2023],
+                }
+            )
+        ),
+    ]
+    sources = [WebSource(title="TSLA", url="https://www.sec.gov/Archives/edgar/data/1/t")]
+    monkeypatch.setattr(
+        "app.agent.edgar_figures",
+        AsyncMock(
+            return_value=(
+                [
+                    Figure("TSLA", 2021, Decimal(100), "[SEC 1]"),
+                    Figure("TSLA", 2022, Decimal(120), "[SEC 2]"),
+                    Figure("TSLA", 2023, Decimal(140), "[SEC 3]"),
+                ],
+                sources,
+            )
+        ),
+    )
+    res = ProductionAgent(retriever=retriever, session_factory=_noop_session).invoke(
+        "Forecast Tesla 2024 revenue from 2021-2023 using linear trend, and summarize Tesla 2023 risk factors."
+    )
+    assert res["error"] is None
+    assert "FY2024 projection: $160.00 million" in res["response"]
+    assert "Coverage notes: Local filing passages were unavailable" in res["response"]
+    assert res["web_sources"] == sources
+
+
+def test_forecast_plus_drivers_keeps_requested_years_for_gap_reporting(grounded_setup, monkeypatch):
+    from decimal import Decimal
+
+    from app.analysis import Figure
+    from app.models import WebSource
+
+    _, primary, _fallback, retriever = grounded_setup
+
+    class FakeResult:
+        def all(self):
+            return [
+                SimpleNamespace(
+                    company="Costco",
+                    ticker="COST",
+                    fiscal_year=2022,
+                    form_type="10-K",
+                    fiscal_period="FY",
+                )
+            ]
+
+    class FakeDB:
+        async def execute(self, stmt):
+            return FakeResult()
+
+    @asynccontextmanager
+    async def costco_session():
+        yield FakeDB()
+
+    costco_hit = replace(
+        _sample_retrieval().hits[0],
+        company="Costco",
+        ticker="COST",
+        fiscal_year=2022,
+        content="Comparable sales and membership fees drove Costco revenue growth.",
+    )
+    retriever.retrieve.return_value = RetrievalResult(
+        filters=RetrievalFilters(query="Costco revenue drivers", companies=("Costco",), fiscal_years=(2022,)),
+        hits=(costco_hit,),
+        gaps=CoverageGap(),
+    )
+
+    primary.ainvoke.side_effect = [
+        AIMessage(
+            content=json.dumps(
+                {
+                    "route": "filing",
+                    "query": "Costco revenue growth drivers",
+                    "companies": ["Costco"],
+                    "fiscal_years": [2021, 2022, 2023, 2024, 2025],
+                }
+            )
+        ),
+        AIMessage(
+            content=json.dumps(
+                {
+                    "metric": "revenue",
+                    "operation": "forecast",
+                    "method": "compound",
+                    "tickers": ["COST"],
+                    "years": [2021, 2022, 2023, 2024, 2025],
+                }
+            )
+        ),
+        AIMessage(
+            content=json.dumps(
+                {
+                    "found": True,
+                    "answer": "Costco FY2026 forecast is $133.10M [SEC 1]; growth was driven by membership fees [1].",
+                    "claims": [
+                        {
+                            "citation_label": "[1]",
+                            "passage_index": 1,
+                            "excerpt": "Comparable sales and membership fees drove Costco revenue growth.",
+                        }
+                    ],
+                }
+            )
+        ),
+    ]
+    sources = [WebSource(title="COST 10-K", url="https://www.sec.gov/Archives/edgar/data/1/c")]
+    monkeypatch.setattr(
+        "app.agent.edgar_figures",
+        AsyncMock(
+            return_value=(
+                [
+                    Figure("COST", 2021, Decimal(100), "[SEC 1]"),
+                    Figure("COST", 2022, Decimal(110), "[SEC 2]"),
+                    Figure("COST", 2023, Decimal(121), "[SEC 3]"),
+                ],
+                sources,
+            )
+        ),
+    )
+
+    res = ProductionAgent(retriever=retriever, session_factory=costco_session).invoke(
+        "Forecast Costco's FY2026 revenue using FY2021-FY2025 compound growth, and explain what drove Costco's revenue growth in its filings."
+    )
+    assert res["error"] is None
+    assert retriever.retrieve.call_args.kwargs["filters"].fiscal_years == (2021, 2022, 2023, 2024, 2025)
+    assert retriever.retrieve.call_args.kwargs["available_pairs"] == {("Costco", 2022, "10-K")}
+    assert len(res["citations"]) == 1
+    assert res["web_sources"] == sources
+
+
+@pytest.mark.parametrize("route", ["analysis", "filing"])
+def test_comparison_and_explanation_are_separated(grounded_setup, monkeypatch, route):
+    from decimal import Decimal
+
+    from app.analysis import Figure
+    from app.models import WebSource
+
+    _, primary, _, retriever = grounded_setup
+    primary.ainvoke.side_effect = [
+        AIMessage(content=json.dumps({"route": route, "sections": ["invented"]})),
+        AIMessage(content='{"operation":"compare","metric":"revenue","tickers":["AAPL","MSFT"],"years":[2022]}'),
+        AIMessage(content='{"answer":"iPhone sales [1].","claims":[{"passage_index":1}]}'),
+    ]
+    figures = [Figure("AAPL", 2022, Decimal(12), "[SEC 1]"), Figure("MSFT", 2022, Decimal(10), "[SEC 2]")]
+    sources = [WebSource(title=f.ticker, url=f"https://www.sec.gov/Archives/edgar/data/1/{f.ticker}") for f in figures]
+    monkeypatch.setattr("app.agent.edgar_figures", AsyncMock(return_value=(figures, sources)))
+    agent = ProductionAgent(retriever=retriever, session_factory=_noop_session)
+    state = agent.invoke("Compare Apple and Microsoft FY2022 revenue and explain what drove iPhone sales")
+    assert state["route"] == "hybrid"
+    assert primary.ainvoke.call_args_list[1].args[0][-1].text == "Compare Apple and Microsoft FY2022 revenue"
+    assert "QUESTION:\nexplain what drove iPhone sales" in primary.ainvoke.call_args.args[0][-1].text
+    assert retriever.retrieve.call_args.kwargs["filters"].sections == ()
+    assert "AAPL FY2022: $12 million [SEC 1]" in state["response"]
+    assert state["response"].endswith("iPhone sales [1].")
+    assert state["citations"][0].excerpt == _sample_retrieval().hits[0].content
+    assert state["web_sources"] == sources
+
+
+@pytest.mark.parametrize("product", ["AWS", ["AWS", "North America"]])
+def test_segment_plan_validation_falls_back_without_reason(grounded_setup, product):
+    _, primary, router, retriever = grounded_setup
+    router.ainvoke.return_value = AIMessage(content='{"route":"analysis"}')
+    primary.ainvoke.side_effect = [
+        AIMessage(content=json.dumps({
+            "operation": "compare", "metric": "operating_income", "product": product,
+            "tickers": ["AMZN"], "years": [2021, 2022],
+        })),
+        AIMessage(content='{"found":false}'),
+    ]
+    state = ProductionAgent(retriever=retriever, session_factory=_noop_session).invoke(
+        "Compare AWS operating income in 2021 and 2022"
+    )
+    assert state["route"] == "filing"
+    assert state["error"] is None
+    retriever.retrieve.assert_awaited_once()
+
+
+def test_coverage_snapshot_reused_and_expires(grounded_setup, monkeypatch):
+    _, _, _, retriever = grounded_setup
+    agent = ProductionAgent(retriever=retriever, session_factory=_coverage_session())
+    from app.retrieval.search import fetch_published_coverage
+
+    lookup = AsyncMock(wraps=fetch_published_coverage)
+    monkeypatch.setattr("app.agent.fetch_published_coverage", lookup)
+
+    async def check():
+        first, second = await asyncio.gather(agent.get_coverage(), agent.get_coverage())
+        assert first == second
+        assert "available_pairs" not in first.model_dump()
+        await agent._search(RetrievalFilters(query="test"))
+        assert retriever.retrieve.call_args.kwargs["available_pairs"] == {
+            ("Apple", 2022, "10-K"), ("Apple", 2023, "10-Q"),
+        }
+        lookup.assert_awaited_once()
+        agent._coverage_until = 0
+        await agent.get_coverage()
+        assert lookup.await_count == 2
+
+    asyncio.run(check())
+
+
+def test_forecast_specialist_timeout_uses_primary(grounded_setup):
+    _, primary, _, retriever = grounded_setup
+    agent = ProductionAgent(retriever=retriever, session_factory=_noop_session)
+    agent.analysis_llm.ainvoke.side_effect = TimeoutError()
+    primary.ainvoke.return_value = AIMessage(content='{"method":"linear"}')
+    choice = asyncio.run(agent._select_forecast_method("forecast", "revenue", "inputs", None))
+    assert choice == "linear"
+    primary.ainvoke.assert_awaited_once()
+
+
+def test_citable_neighbors_preserve_page_and_budget(grounded_setup):
+    _, primary, _, retriever = grounded_setup
+    result = _sample_retrieval()
+    hit = result.hits[0]
+    header = replace(hit, passage_id=uuid4(), content="Year ended 2022 2021", pdf_page=23)
+    oversized = replace(hit, passage_id=uuid4(), content="x" * 8001)
+    result = replace(result, hits=(replace(hit, neighbors=(header, oversized, header)),))
+    assert result.evidence()[1:] == (header,)
+    retriever.retrieve.return_value = result
+    primary.ainvoke.return_value = AIMessage(
+        content='{"answer":"Years [2].","claims":[{"passage_index":2}]}'
+    )
+    state = ProductionAgent(retriever=retriever, session_factory=_noop_session).invoke("Apple periods")
+    assert state["citations"][0].passage_id == header.passage_id
+    assert state["citations"][0].pdf_page == 23
+
+
+def test_analysis_followup_does_not_imitate_previous_answer(grounded_setup, monkeypatch):
+    from app.analysis import AnalysisGap
+
+    _, primary, router, retriever = grounded_setup
+    router.ainvoke.return_value = AIMessage(content=json.dumps({
+        "route": "analysis", "query": "Microsoft FY2021 and FY2022 revenue comparison",
+    }))
+    primary.ainvoke.return_value = AIMessage(
+        content='{"operation":"compare","metric":"revenue","tickers":["MSFT"],"years":[2021,2022]}'
+    )
+    monkeypatch.setattr("app.agent.edgar_figures", AsyncMock(side_effect=AnalysisGap("missing")))
+    ProductionAgent(retriever=retriever, session_factory=_noop_session).invoke([
+        HumanMessage(content="Compare Apple FY2021 and FY2022 revenue"),
+        AIMessage(content="AAPL FY2021: $365,817 million [SEC 1]"),
+        HumanMessage(content="What about Microsoft for the same fiscal years?"),
+    ])
+    messages = primary.ainvoke.call_args.args[0]
+    assert len(messages) == 2
+    assert "Microsoft FY2021 and FY2022 revenue comparison" in messages[1].text
+    assert "[SEC 1]" not in messages[1].text
+
+
+def test_split_year_headers_must_match_the_page():
+    from app.agent import _column_context
+
+    hit = _sample_retrieval().hits[0]
+    header = replace(hit, content="Year Ended June 30, 2022 2021 2020")
+    assert "2=FY2021" in _column_context(replace(hit, neighbors=(header,)))
+    assert not _column_context(replace(hit, neighbors=(replace(header, pdf_page=7),)))

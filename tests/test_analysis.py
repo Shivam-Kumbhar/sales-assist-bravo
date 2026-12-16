@@ -99,3 +99,91 @@ def test_annual_plan_normalizes_shared_year_and_rejects_forecast_gaps():
             tickers=["AAPL"],
             years=[2020, 2021, 2023],
         )
+
+
+def test_plan_resolves_company_names_method_aliases_and_multi_compare():
+    plan = AnalysisPlan(
+        metric="revenue",
+        operation="compare",
+        tickers=["Apple", "Microsoft", "Tesla Inc."],
+        years=[2022],
+    )
+    assert plan.tickers == ["AAPL", "MSFT", "TSLA"]
+
+    forecast = AnalysisPlan(
+        metric="revenue",
+        operation="forecast",
+        tickers=["Costco"],
+        years=[2021, 2022, 2023],
+        method="cagr",
+    )
+    assert forecast.tickers == ["COST"]
+    assert forecast.method == "compound"
+
+    multi = calculate(
+        [
+            Figure("AAPL", 2022, Decimal(100), "[SEC 1]"),
+            Figure("MSFT", 2022, Decimal(200), "[SEC 2]"),
+            Figure("TSLA", 2022, Decimal(80), "[SEC 3]"),
+        ],
+        "compare",
+    )
+    assert "MSFT FY2022 was $100 million higher than AAPL FY2022" in multi
+    assert "TSLA FY2022 was $20 million lower than AAPL FY2022" in multi
+
+
+def test_full_year_10k_with_q4_marker_excludes_quarter_and_late_filing():
+    row = {
+        "form": "10-K", "fp": "Q4", "fy": 2019, "filed": "2019-10-11",
+        "accn": "0000909832-19-000019", "start": "2018-09-03",
+        "end": "2019-09-01", "val": 152703000000,
+    }
+    rows = [row, {**row, "start": "2019-06-01", "val": 1}]
+    facts = {"cik": 1, "entityName": "Example", "facts": {
+        "us-gaap": {"Revenues": {"units": {"USD": rows}}}
+    }}
+    assert annual_fact(facts, "revenue", 2019)[0] == 152703
+    row["filed"] = "2020-04-01"
+    with pytest.raises(AnalysisGap):
+        annual_fact(facts, "revenue", 2019)
+
+
+def test_edgar_concurrent_issuer_results_keep_plan_order(monkeypatch):
+    import asyncio
+
+    from app.analysis import edgar_figures
+    from app.models import WebSource
+
+    ready = asyncio.Event()
+
+    async def lookup(client, ticker):
+        if ticker == "AAPL":
+            await asyncio.wait_for(ready.wait(), timeout=1)
+        else:
+            ready.set()
+        return ticker
+
+    def fact(ticker, *_):
+        return Decimal(1), WebSource(title=ticker, url="https://www.sec.gov/Archives/edgar/data/1/x")
+
+    monkeypatch.setattr("app.analysis.search_edgar", lookup)
+    monkeypatch.setattr("app.analysis.annual_fact", fact)
+    plan = AnalysisPlan(metric="revenue", operation="compare", tickers=["AAPL", "MSFT"], years=[2022])
+    figures, sources = asyncio.run(edgar_figures(plan, "test"))
+    assert [source.title for source in sources] == ["AAPL", "MSFT"]
+    assert [(f.ticker, f.citation) for f in figures] == [("AAPL", "[SEC 1]"), ("MSFT", "[SEC 2]")]
+
+
+def test_sales_mix_requires_reconciling_columns_and_reports_signed_shift():
+    from app.analysis import sales_mix
+
+    table = (
+        "Net sales by category (in millions):\n| | 2022 | 2021 |\n| --- | --- | --- |\n"
+        "| A (1) | $ 90 | $ 50 |\n| B | 80 | 20 |\n| C | 30 | 30 |\n"
+        "| Total net sales | $ 200 | $ 100 |"
+    )
+    answer = sales_mix(table, [2021, 2022])
+    assert "50.00%) → $90 (45.00%) (-5.00 percentage points)" in answer
+    assert "Largest absolute shift: B (+20.00 percentage points)" in answer
+    assert sales_mix(table.replace("$ 200", "$ 201"), [2021, 2022]) is None
+    assert sales_mix(table, [2021, 2023]) is None

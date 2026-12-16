@@ -219,3 +219,147 @@ def test_live_apple_retrieval_and_gap_reporting() -> None:
             await db.dispose()
 
     asyncio.run(check())
+
+
+def test_retrieve_many_batches_embeddings_balances_hits_and_merges_gaps(monkeypatch) -> None:
+    from app.retrieval.filters import RetrievalFilters
+
+    class FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def all(self):
+            return self._rows
+
+    class FakeDB:
+        async def execute(self, stmt):
+            return FakeResult(
+                [
+                    SimpleNamespace(company="Apple", fiscal_year=2022, form_type="10-K"),
+                    SimpleNamespace(company="Microsoft", fiscal_year=2022, form_type="10-K"),
+                ]
+            )
+
+    embedder = SimpleNamespace(embed_texts=None)
+    embed_calls: list[list[str]] = []
+
+    async def fake_embed_texts(texts, **_kwargs):
+        embed_calls.append(list(texts))
+        return [[0.1, 0.2] for _ in texts]
+
+    embedder.embed_texts = fake_embed_texts
+    retriever = HybridRetriever(embedder=embedder)
+
+    def make_hit(company: str, rrf: float):
+        return SimpleNamespace(
+            passage_id=uuid4(),
+            company=company,
+            rrf_score=rrf,
+        )
+
+    from app.retrieval.search import RetrievedPassage
+
+    apple_hits = [
+        RetrievedPassage(
+            passage_id=uuid4(),
+            document_id=uuid4(),
+            document_version="a" * 64,
+            company="Apple",
+            ticker="AAPL",
+            form_type="10-K",
+            fiscal_year=2022,
+            fiscal_period="FY",
+            pdf_page=10 + i,
+            printed_page_label=None,
+            section="Risk Factors",
+            passage_index=i,
+            content=f"Apple hit {i}",
+            rrf_score=0.5 - i * 0.01,
+        )
+        for i in range(3)
+    ]
+    msft_hits = [
+        RetrievedPassage(
+            passage_id=uuid4(),
+            document_id=uuid4(),
+            document_version="b" * 64,
+            company="Microsoft",
+            ticker="MSFT",
+            form_type="10-K",
+            fiscal_year=2022,
+            fiscal_period="FY",
+            pdf_page=20 + i,
+            printed_page_label=None,
+            section="MD&A",
+            passage_index=i,
+            content=f"MSFT hit {i}",
+            rrf_score=0.2 - i * 0.01,
+        )
+        for i in range(3)
+    ]
+
+    async def fake_search_with_vector(db, active, *_args, **_kwargs):
+        return apple_hits if "Apple" in active.companies else msft_hits
+
+    monkeypatch.setattr(retriever, "_search_with_vector", fake_search_with_vector)
+
+    res = asyncio.run(
+        retriever.retrieve_many(
+            FakeDB(),
+            [
+                RetrievalFilters(query="Apple risks", companies=("Apple",), fiscal_years=(2022,)),
+                RetrievalFilters(query="Microsoft cloud", companies=("Microsoft",), fiscal_years=(2022,)),
+                RetrievalFilters(query="NVIDIA risks", companies=("NVIDIA",), fiscal_years=(2022,)),
+            ],
+            top_k=4,
+            expand_neighbors=False,
+        )
+    )
+    assert embed_calls == [["Apple risks", "Microsoft cloud"]]
+    assert [h.company for h in res.hits] == ["Apple", "Microsoft", "Apple", "Microsoft"]
+    assert res.gaps.missing_companies == ("NVIDIA",)
+
+    no_match = asyncio.run(
+        retriever.retrieve_many(
+            FakeDB(),
+            [
+                RetrievalFilters(query="NVIDIA 2022", companies=("NVIDIA",), fiscal_years=(2022,)),
+                RetrievalFilters(query="Tesla 2022", companies=("Tesla",), fiscal_years=(2022,)),
+            ],
+            expand_neighbors=False,
+        )
+    )
+    assert no_match.hits == ()
+    assert len(embed_calls) == 1
+    assert no_match.gaps.missing_companies == ("NVIDIA", "Tesla")
+
+
+def test_fiscal_year_range_and_four_issuer_slice_balance():
+    query = "Compare Apple, Costco, Microsoft and Walmart FY2021–FY2023"
+    filters = extract_filters_from_query(query)
+    assert filters.fiscal_years == (2021, 2022, 2023)
+    pairs = {(company, year, "10-K") for company in filters.companies for year in filters.fiscal_years}
+
+    class FakeDB:
+        calls = 0
+
+        async def execute(self, stmt):
+            self.calls += 1
+            rows = [
+                {"bucket": i, "lexical": False, "passage_id": uuid4(), "document_id": uuid4(),
+                     "document_version": "a" * 64, "company": c, "ticker": "ABC", "form_type": "10-K",
+                     "fiscal_year": y, "fiscal_period": "FY", "pdf_page": 1, "printed_page_label": None,
+                     "section": None, "passage_index": rank, "content": "example"}
+                for i, (c, y, _) in enumerate(sorted(pairs)) for rank in range(2)
+            ]
+            return SimpleNamespace(mappings=lambda: rows)
+
+    from unittest.mock import AsyncMock
+
+    db = FakeDB()
+    embedder = SimpleNamespace(embed_texts=AsyncMock(return_value=[[0.1] * 768]))
+    res = asyncio.run(HybridRetriever(embedder).retrieve_many(
+        db, [filters], available_pairs=pairs, expand_neighbors=False,
+    ))
+    assert {(h.company, h.fiscal_year, h.form_type) for h in res.hits} == pairs
+    assert db.calls == 1

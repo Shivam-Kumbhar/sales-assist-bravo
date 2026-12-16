@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from sqlalchemy import select
@@ -34,7 +34,9 @@ def validate_citation(
     return ResolvedCitation(**data, source=Source.model_validate(evidence))
 
 
-async def resolve_citation(db: AsyncSession, claim: Citation) -> ResolvedCitation:
+async def resolve_citations(db: AsyncSession, claims: Sequence[Citation]) -> list[ResolvedCitation]:
+    if not claims:
+        return []
     query = (
         select(
             passages.c.id,
@@ -48,6 +50,11 @@ async def resolve_citation(db: AsyncSession, claim: Citation) -> ResolvedCitatio
             documents.c.fiscal_year,
         )
         .select_from(passages.join(documents))
-        .where(passages.c.id == claim.passage_id)
+        .where(passages.c.id.in_({claim.passage_id for claim in claims}))
     )
-    return validate_citation(claim, (await db.execute(query)).mappings().one_or_none())
+    evidence = {row["id"]: row for row in (await db.execute(query)).mappings()}
+    return [validate_citation(claim, evidence.get(claim.passage_id)) for claim in claims]
+
+
+async def resolve_citation(db: AsyncSession, claim: Citation) -> ResolvedCitation:
+    return (await resolve_citations(db, [claim]))[0]

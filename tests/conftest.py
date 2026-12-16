@@ -22,10 +22,15 @@ _ENV_KEYS_USED_BY_SETTINGS = (
     "OPENAI_MODEL",
     "PRIMARY_MODEL",
     "FALLBACK_MODEL",
+    "ANALYSIS_MODEL",
+    "SEC_USER_AGENT",
     "LANGCHAIN_TRACING_V2",
     "LANGCHAIN_API_KEY",
     "LANGCHAIN_PROJECT",
     "LANGSMITH_TRACING",
+    "LANGSMITH_TRACING_V2",
+    "LANGSMITH_API_KEY",
+    "LANGSMITH_PROJECT",
     "APP_ENV",
     "LOG_LEVEL",
     "RATE_LIMIT",
@@ -40,6 +45,7 @@ def isolate_tracing_and_caches(monkeypatch: pytest.MonkeyPatch):
     snapshot = dict(os.environ)
     monkeypatch.setenv("LANGCHAIN_TRACING_V2", "false")
     monkeypatch.setenv("LANGSMITH_TRACING", "false")
+    monkeypatch.setenv("LANGSMITH_TRACING_V2", "false")
     get_settings.cache_clear()
     engine.cache_clear()
     try:

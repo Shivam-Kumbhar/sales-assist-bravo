@@ -27,7 +27,7 @@ export interface ChatResponse {
   timestamp: string
 }
 
-interface WebSource {
+export interface WebSource {
   title: string
   url: string
 }

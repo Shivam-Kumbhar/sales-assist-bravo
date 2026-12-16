@@ -113,14 +113,6 @@ class MetricResponse(BaseModel):
     )
 
 
-class ErrorResponse(BaseModel):
-    """standard error response model for the API"""
-
-    error: str
-    details: str | None = None
-    request_id: str | None = None
-
-
 class CompanyCoverage(BaseModel):
     company: str
     ticker: str
@@ -132,5 +124,6 @@ class CompanyCoverage(BaseModel):
 class CoverageResponse(BaseModel):
     available: bool = True
     total_filings: NonNegativeInt = 0
+    available_pairs: set[tuple[str, int, str]] = Field(default_factory=set, exclude=True)
     companies: list[CompanyCoverage] = Field(default_factory=list)
     summary: str

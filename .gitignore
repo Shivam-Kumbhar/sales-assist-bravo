@@ -7,12 +7,25 @@
 .venv/
 venv/
 
-# Python caches
+# Python caches & build artifacts
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
+*.egg-info/
+dist/
+build/
+coverage/
+.coverage
 
-# Local databases / vector stores
+# Generated ingestion markdowns & local databases
+backend/database/markdowns/
 *.sqlite3
 chroma_*_db/
+
+# Editor, OS & local AI tool symlinks
+.vscode/
+.DS_Store
+*.log
+.agents/
+.claude/

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -9,9 +10,22 @@ from decimal import Decimal
 from typing import Literal, Self
 
 import httpx
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.models import WebSource
+from app.retrieval.filters import resolve_company_ticker
+
+
+def normalize_forecast_method(raw: object) -> Literal["linear", "compound"] | None:
+    """Normalize LLM or user forecast method labels into 'linear' or 'compound'."""
+    if not isinstance(raw, str):
+        return None
+    key = re.sub(r"[\s_-]+", "", raw.strip().lower())
+    if key in {"linear", "lineartrend", "straightline", "average", "averageannualchange"}:
+        return "linear"
+    if key in {"compound", "compoundgrowth", "cagr", "exponential", "geometric"}:
+        return "compound"
+    return None
 
 
 class AnalysisGap(Exception):
@@ -26,15 +40,21 @@ class AnalysisPlan(BaseModel, extra="forbid"):
         "gross_profit",
         "operating_cash_flow",
     ]
-    tickers: list[str] = Field(min_length=1, max_length=2)
+    tickers: list[str] = Field(min_length=1, max_length=5)
     years: list[int] = Field(min_length=1, max_length=10)
     operation: Literal["compare", "cagr", "forecast"]
+    method: Literal["linear", "compound"] | None = None
     product: str | None = Field(default=None, min_length=1, max_length=80)
     report_year: int | None = Field(default=None, ge=2000, le=2100)
 
+    @field_validator("method", mode="before")
+    @classmethod
+    def coerce_method(cls, value: object) -> Literal["linear", "compound"] | None:
+        return normalize_forecast_method(value) if value is not None else None
+
     @model_validator(mode="after")
     def check_inputs(self) -> Self:
-        self.tickers = [ticker.strip().upper() for ticker in self.tickers]
+        self.tickers = [resolve_company_ticker(ticker).strip().upper() for ticker in self.tickers]
         if any(not re.fullmatch(r"[A-Z][A-Z.-]{0,9}", t) for t in self.tickers):
             raise AnalysisGap("Please specify the company tickers.")
         self.tickers = list(dict.fromkeys(self.tickers))
@@ -44,9 +64,10 @@ class AnalysisPlan(BaseModel, extra="forbid"):
         if self.product and self.metric != "revenue":
             raise AnalysisGap("Product comparisons currently support net sales only.")
         if self.operation == "compare":
-            if len(self.tickers) * len(self.years) != 2:
+            count = len(self.tickers) * len(self.years)
+            if count < 2 or count > 10:
                 raise AnalysisGap(
-                    "Compare two fiscal years or two companies in one fiscal year."
+                    "Compare at least two fiscal years or companies (up to 10 total figures)."
                 )
         elif (
             len(self.tickers) != 1
@@ -129,7 +150,8 @@ def annual_fact(
         for row in gaap.get(tag, {}).get("units", {}).get("USD", []):
             if (
                 row["form"] != "10-K"
-                or row.get("fp") != "FY"
+                # Some 10-Ks (e.g. Costco FY2019) tag even full-year flows as Q4.
+                or row.get("fp") not in {"FY", "Q4"}
                 or row.get("fy") != report_year
             ):
                 continue
@@ -177,22 +199,27 @@ def annual_fact(
     )
 
 
+def _describe_delta(first: Figure, last: Figure) -> str:
+    baseline = f"{first.ticker} FY{first.year}"
+    target = f"{last.ticker} FY{last.year}"
+    delta = last.millions - first.millions
+    if not delta:
+        return f"{target} and {baseline} are equal."
+    direction = "higher" if delta > 0 else "lower"
+    change = f"{target} was ${abs(delta):,f} million {direction} than {baseline}."
+    if first.millions <= 0:
+        return (
+            change
+            + " Percentage change omitted because the baseline is zero or negative."
+        )
+    return f"{change} Relative difference: {delta:,f} / {first.millions:,f} = {delta / first.millions:+.2%}."
+
+
 def calculate(figures: list[Figure], method: str) -> str:
+    if method == "compare":
+        return "\n".join(_describe_delta(figures[0], item) for item in figures[1:])
     first, last = figures[0], figures[-1]
     delta = last.millions - first.millions
-    if method == "compare":
-        baseline = f"{first.ticker} FY{first.year}"
-        target = f"{last.ticker} FY{last.year}"
-        if not delta:
-            return f"{target} and {baseline} are equal."
-        direction = "higher" if delta > 0 else "lower"
-        change = f"{target} was ${abs(delta):,f} million {direction} than {baseline}."
-        if first.millions <= 0:
-            return (
-                change
-                + " Percentage change omitted because the baseline is zero or negative."
-            )
-        return f"{change} Relative difference: {delta:,f} / {first.millions:,f} = {delta / first.millions:+.2%}."
     years = last.year - first.year
     if method in {"cagr", "compound"}:
         if any(f.millions <= 0 for f in figures):
@@ -210,32 +237,76 @@ def calculate(figures: list[Figure], method: str) -> str:
         assumption = f"the average annual change of {slope:+,.2f} million USD continues"
     else:
         raise AnalysisGap("That calculation method is unavailable.")
-    return f"FY{last.year + 1} projection: ${estimate:,.2f} million, assuming {assumption}."
+    return (
+        f"Method: {method} projection.\n"
+        f"FY{last.year + 1} projection: ${estimate:,.2f} million, assuming {assumption}."
+    )
 
 
-def product_sales(content: str, product: str, year: int) -> tuple[Decimal, str] | None:
-    """Only read a named row under an explicit year and sales caption."""
+def _sales_column(content: str, year: int) -> dict[str, tuple[Decimal, str]]:
+    """Read named rows only under an explicit year, sales caption and scale."""
     caption, _, table = content.partition("|")
     if not re.search(r"\b(?:net sales|revenues?)\b", caption, re.IGNORECASE):
-        return None
+        return {}
     scale = re.search(r"\bin (millions|thousands|billions)\b", caption, re.IGNORECASE)
     if not scale or "$" not in table:
-        return None
+        return {}
     rows = [line for line in ("|" + table).splitlines() if line.startswith("|")]
     headers = [s.strip() for s in rows[0].strip("|").split("|")]
     if headers.count(str(year)) != 1:
-        return None
+        return {}
     column = headers.index(str(year))
+    sales = {}
     for row in rows[2:]:
         cells = [s.strip() for s in row.strip("|").split("|")]
         label = re.sub(r"(?:\s*\(\d+\))+$", "", cells[0])
-        if label.casefold() != product.casefold() or len(cells) != len(headers):
+        if not label or len(cells) != len(headers):
             continue
         raw = cells[column].removeprefix("$").strip()
         if re.fullmatch(r"\d+(?:,\d{3})*(?:\.\d+)?", raw):
             factor = {"thousands": Decimal("0.001"), "millions": 1, "billions": 1000}
-            return Decimal(raw.replace(",", "")) * factor[scale[1].lower()], row
+            if label in sales:
+                return {}
+            sales[label] = Decimal(raw.replace(",", "")) * factor[scale[1].lower()], row
+    return sales
+
+
+def product_sales(content: str, product: str, year: int) -> tuple[Decimal, str] | None:
+    for label, sale in _sales_column(content, year).items():
+        if label.casefold() == product.casefold():
+            return sale
     return None
+
+
+def sales_mix(content: str, years: list[int]) -> str | None:
+    """Compute shares only when a complete product table reconciles in every column."""
+    if len(years) < 2 or not re.search(r"by category|by (?:significant )?products", content, re.IGNORECASE):
+        return None
+    columns = [_sales_column(content, year) for year in years]
+    totals = []
+    for column in columns:
+        total, _ = column.pop("Total net sales", (0, ""))
+        if total <= 0 or len(column) < 2 or sum(v for v, _ in column.values()) != total:
+            return None
+        totals.append(total)
+    if any(column.keys() != columns[0].keys() for column in columns):
+        return None
+    periods = " → ".join(f"FY{year}" for year in years)
+    lines = [f"Net sales mix, {periods} (USD millions) [1]",
+             "Total net sales " + " → ".join(f"${v:,f}" for v in totals)]
+    changes = {}
+    for label in columns[0]:
+        amounts = [column[label][0] for column in columns]
+        shares = [value / total for value, total in zip(amounts, totals, strict=True)]
+        changes[label] = (shares[-1] - shares[0]) * 100
+        values = " → ".join(
+            f"${value:,f} ({share:.2%})" for value, share in zip(amounts, shares, strict=True)
+        )
+        lines.append(f"{label}  {values} ({changes[label]:+.2f} percentage points) [1]")
+    for label, delta in changes.items():
+        if delta and abs(delta) == max(map(abs, changes.values())):
+            lines.append(f"Largest absolute shift: {label} ({delta:+.2f} percentage points) [1].")
+    return "\n".join(lines)
 
 
 async def edgar_figures(
@@ -245,8 +316,13 @@ async def edgar_figures(
     async with httpx.AsyncClient(
         headers={"User-Agent": user_agent}, timeout=15
     ) as client:
-        for ticker in plan.tickers:
-            facts = await search_edgar(client, ticker)
+        # Wait for all requests before closing the shared client, including on issuer errors.
+        results = await asyncio.gather(
+            *(search_edgar(client, ticker) for ticker in plan.tickers), return_exceptions=True
+        )
+        for ticker, facts in zip(plan.tickers, results, strict=True):
+            if isinstance(facts, BaseException):
+                raise facts
             for year in plan.years:
                 value, source = annual_fact(facts, plan.metric, year, plan.report_year)
                 sources.append(source)

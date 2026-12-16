@@ -267,7 +267,48 @@ def test_multiturn_thread_does_not_serve_stale_followup_cache(api):
     assert r2["cached"] is False
 
 
-def test_analysis_forecast_uses_separate_model_and_caches_sources(api, monkeypatch):
+def test_analysis_plan_failure_logs_stage_without_model_text(api, monkeypatch):
+    client, model, _ = api
+    model.ainvoke.side_effect = [
+        AIMessage(content='{"route":"analysis"}'),
+        AIMessage(content="private model output"),
+    ]
+    warning = Mock()
+    monkeypatch.setattr("app.agent.logger.warning", warning)
+    response = client.post("/chat", json={"message": "Forecast Apple revenue from 2021-2023."})
+    assert response.status_code == 502
+    assert "private model output" not in response.text
+    template, *args = warning.call_args.args
+    assert template % tuple(args) == "Analysis failed: stage=plan_json reason=missing_json_object"
+
+
+def test_forecast_missing_verified_year_explains_gap(api, monkeypatch):
+    client, model, _ = api
+    model.ainvoke.side_effect = [
+        AIMessage(content='{"route":"analysis"}'),
+        AIMessage(
+            content='{"metric":"revenue","operation":"forecast","tickers":["AAPL"],"years":[2021,2022,2023]}'
+        ),
+    ]
+    facts = {"entityName": "Apple Inc.", "facts": {}}
+    monkeypatch.setattr("app.analysis.search_edgar", AsyncMock(return_value=facts))
+    response = client.post("/chat", json={"message": "Forecast Apple revenue from 2021-2023."})
+    assert response.status_code == 200
+    assert response.json()["response"] == "I couldn’t verify Apple Inc. FY2021 revenue in SEC data."
+    assert not response.json()["web_sources"]
+    assert model.ainvoke.await_count == 2
+
+
+@pytest.mark.parametrize(
+    "method, estimate, assumption",
+    [
+        ("compound", "$133.10", "historical compound growth rate of 10.00%"),
+        ("linear", "$131.50", "average annual change of +10.50 million USD"),
+    ],
+)
+def test_analysis_forecast_uses_separate_model_and_caches_sources(
+    api, monkeypatch, method, estimate, assumption
+):
     from decimal import Decimal
 
     from app.analysis import Figure
@@ -279,9 +320,8 @@ def test_analysis_forecast_uses_separate_model_and_caches_sources(api, monkeypat
         AIMessage(
             content='{"metric":"revenue","operation":"forecast","tickers":["ABC"],"years":[2020,2021,2022]}'
         ),
-        AIMessage(content="Sales could rise if the trend continues."),
     ]
-    specialist = AsyncMock(return_value=AIMessage(content='{"method":"compound"}'))
+    specialist = AsyncMock(return_value=AIMessage(content=json.dumps({"method": method})))
     monkeypatch.setattr(main.agent, "analysis_llm", SimpleNamespace(ainvoke=specialist))
     sources = [
         WebSource(
@@ -298,9 +338,24 @@ def test_analysis_forecast_uses_separate_model_and_caches_sources(api, monkeypat
     )
     payload = {"message": "Forecast ABC annual revenue for 2023 from 2020-2022."}
     first = client.post("/chat", json=payload).json()
-    assert "$133.10" in first["response"]
+    assert f"Method: {method} projection." in first["response"]
+    assert f"FY2023 projection: {estimate} million, assuming the {assumption} continues." in first["response"]
+    assert "ABC FY2021: $110 million [SEC 2]" in first["response"]
     assert len(first["web_sources"]) == 3
     second = client.post("/chat", json=payload).json()
     assert second["cached"] and second["web_sources"] == first["web_sources"]
     specialist.assert_awaited_once()
     retriever.retrieve.assert_not_awaited()
+
+
+@pytest.mark.parametrize("answer", ["Bad label [2]", "Missing SEC source [SEC 1] [1]"])
+def test_unverified_inline_labels_are_not_cached(api, answer):
+    client, model, _ = api
+    route = AIMessage(content='{"route":"filing"}')
+    bad = _cited_reply(answer, "First reply.")
+    model.ainvoke.side_effect = [route, bad, bad, route, _cited_reply("Recovered [1]", "First reply.")]
+    payload = {"message": "Apple 2022 products"}
+    assert client.post("/chat", json=payload).status_code == 502
+    second = client.post("/chat", json=payload)
+    assert second.status_code == 200
+    assert second.json()["cached"] is False

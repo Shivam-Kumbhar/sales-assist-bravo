@@ -40,9 +40,18 @@ class Settings(BaseSettings):
     sec_user_agent: str = "Bravo Capital Document Copilot research"
 
     # LangSmith
-    langchain_tracing_v2: bool = True
-    langchain_api_key: SecretStr = SecretStr("")
-    langchain_project: str = "sales-assist-bravo"
+    langchain_tracing_v2: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("langsmith_tracing_v2", "langsmith_tracing", "langchain_tracing_v2"),
+    )
+    langchain_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices("langsmith_api_key", "langchain_api_key"),
+    )
+    langchain_project: str = Field(
+        default="sales-assist-bravo",
+        validation_alias=AliasChoices("langsmith_project", "langchain_project"),
+    )
 
     # Application
     app_env: str = "development"
