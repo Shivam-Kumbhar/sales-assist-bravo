@@ -32,7 +32,8 @@ GENERAL_FALLBACK_RE = re.compile(
     r"(?:\b(?:what\s+(?:filings?|companies|years?|documents?|data|can\s+(?:you|u)\s+do|are\s+(?:you|u))|"
     r"which\s+(?:filings?|companies|years?|documents?)|"
     r"do\s+you\s+(?:have|cover)\s+(?:any\s+)?(?:filings?|companies|years?|documents?|data|10-?ks?|10-?qs?)|"
-    r"available\s+(?:filings?|documents?|companies|years?)|coverage|in\s+(?:the|your)\s+(?:database|corpus)|"
+    r"(?:list|show|what\s+are(?:\s+the)?)\s+available\s+(?:filings?|documents?|companies|years?)|"
+    r"which\s+.{0,30}\bare\s+available|coverage|in\s+(?:the|your)\s+(?:database|corpus)|"
     r"who\s+are\s+(?:you|u)|how\s+(?:do\s+i|to)\s+use|help|thanks?|thank\s+you)\b|"
     r"^\s*(?:hi|hello|hey|good\s+(?:morning|afternoon|evening))\b)",
     re.IGNORECASE,

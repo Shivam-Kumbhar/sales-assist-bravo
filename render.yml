@@ -30,8 +30,14 @@ services:
 
       # Supply the hosted OpenAI-compatible endpoint, model and key in Render.
       - key: OPENAI_BASE_URL
-        sync: false
+        value: https://integrate.api.nvidia.com/v1
       - key: OPENAI_MODEL
+        value: qwen/qwen4-35b-a3b
+      - key: FALLBACK_MODEL
+        value: nvidia/nemotron-3.5-lightning-30b-a3b
+      - key: ANALYSIS_MODEL
+        value: nvidia/nemotron-3-ultra-550b-a55b
+      - key: SEC_USER_AGENT
         sync: false
       - key: OPENAI_API_KEY
         sync: false
@@ -39,13 +45,13 @@ services:
       - key: DATABASE_URL
         sync: false
       - key: EMBEDDING_BASE_URL
-        sync: false
+        value: https://integrate.api.nvidia.com/v1
       - key: EMBEDDING_API_KEY
         sync: false
       - key: EMBEDDING_MODEL
-        value: text-embedding-3-small
+        value: nvidia/nemotron-3.5-embed-1b
       - key: EMBEDDING_DIMENSIONS
-        value: "1536"
+        value: "768"
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_ANON_KEY

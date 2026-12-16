@@ -443,6 +443,11 @@ def test_parse_json_think_tags_and_fast_router_resilience(grounded_setup):
     retriever.retrieve.assert_not_called()
     primary.ainvoke.assert_not_called()
 
+    from app.planner import GENERAL_FALLBACK_RE
+
+    assert not GENERAL_FALLBACK_RE.search("Explain what the available filings imply about Microsoft capex.")
+    assert GENERAL_FALLBACK_RE.search("Which Apple 10-Ks are available?")
+
 
 def test_empty_database_returns_clear_not_found_message(grounded_setup):
     _, primary, fallback, retriever = grounded_setup
