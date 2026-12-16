@@ -269,9 +269,10 @@ class ProductionAgent:
                     self._coverage_until = time.monotonic() + 30
                 return coverage
         except Exception as exc:  # noqa: BLE001 - degrade cleanly when DB is unreachable
+            db_host = urlsplit(get_settings().database_url.get_secret_value()).hostname
             logger.warning(
                 "Failed to load filing coverage",
-                extra={"extra_data": {"error": type(exc).__name__}},
+                extra={"extra_data": {"error": type(exc).__name__, "db_host": db_host}},
             )
             return CoverageResponse(
                 available=False,
@@ -388,7 +389,7 @@ class ProductionAgent:
         except Exception as exc:  # noqa: BLE001 - fall back to deterministic routing/filters
             logger.warning(
                 "Fast router call failed",
-                extra={"extra_data": {"error": type(exc).__name__}},
+                extra={"extra_data": {"error": type(exc).__name__, "llm_host": urlsplit(get_settings().base_url).hostname}},
             )
             if is_general_fallback:
                 return planner.general_result(planner.default_general_reply(coverage), latest, coverage, "assistant-fallback")

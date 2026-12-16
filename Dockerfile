@@ -23,7 +23,10 @@ ENV PATH="/srv/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-RUN useradd --create-home --uid 10001 api
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 api
 COPY --from=builder /srv/.venv /srv/.venv
 COPY app/ ./app/
 COPY backend/alembic.ini ./backend/alembic.ini
